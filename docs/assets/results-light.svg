@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="414" viewBox="0 0 920 414" role="img" aria-labelledby="t d">
+<title id="t">Visk vs. other Danish speech models on real podcasts</title>
+<desc id="d">Share of English terms and names written correctly, and word error rate, on 461 clips from four held-out Danish podcasts. Visk Danglish Turbo: 70.1% terms, 2.51% WER; Visk Danglish Large: 65.4% terms, 2.8% WER; Whisper large-v3: 54.7% terms, 5.08% WER; Whisper large-v3-turbo: 53.8% terms, 5.75% WER; Hviske v6: 51.0% terms, 4.83% WER; Hviske v5.3: 43.8% terms, 8.44% WER; Edda v0.2 large: 36.5% terms, 7.02% WER; Edda v0.2: 33.9% terms, 6.79% WER.</desc>
+<g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
+<text x="0" y="22" font-size="17" font-weight="600" fill="#1f2328">Real Danish podcasts, never seen in training</text>
+<text x="0" y="45" font-size="13" fill="#59636e">461 clips from four tech and business shows. Disputed terms adjudicated blind.</text>
+<rect x="0" y="62" width="10" height="10" rx="2" fill="#c07a0c"/><text x="16" y="71.5" font-size="12" fill="#59636e">Visk</text><rect x="58" y="62" width="10" height="10" rx="2" fill="#868d97"/><text x="74" y="71.5" font-size="12" fill="#59636e">Other models</text>
+<text x="214" y="100" font-size="13" font-weight="600" fill="#1f2328">Terms and names right<tspan font-weight="400" fill="#59636e">  ·  higher is better</tspan></text>
+<text x="620" y="100" font-size="13" font-weight="600" fill="#1f2328">Word error rate<tspan font-weight="400" fill="#59636e">  ·  lower is better</tspan></text>
+<line x1="214.0" y1="112" x2="214.0" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="214.0" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">0%</text>
+<line x1="297.5" y1="112" x2="297.5" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="297.5" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">25%</text>
+<line x1="381.0" y1="112" x2="381.0" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="381.0" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">50%</text>
+<line x1="464.5" y1="112" x2="464.5" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="464.5" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">75%</text>
+<line x1="548.0" y1="112" x2="548.0" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="548.0" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">100%</text>
+<line x1="620.0" y1="112" x2="620.0" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="620.0" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">0%</text>
+<line x1="674.4" y1="112" x2="674.4" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="674.4" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">2%</text>
+<line x1="728.8" y1="112" x2="728.8" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="728.8" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">4%</text>
+<line x1="783.2" y1="112" x2="783.2" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="783.2" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">6%</text>
+<line x1="837.6" y1="112" x2="837.6" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="837.6" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">8%</text>
+<line x1="892.0" y1="112" x2="892.0" y2="368" stroke="#e3e7eb" stroke-width="1"/>
+<text x="892.0" y="386" font-size="11" text-anchor="middle" fill="#59636e" style="font-variant-numeric: tabular-nums">10%</text>
+<text x="0" y="129.5" font-size="13" font-weight="600" fill="#1f2328">Visk Danglish Turbo</text>
+<path d="M214.0,118.0 h230.1 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-230.1 z" fill="#c07a0c"/>
+<text x="454.1" y="129.5" font-size="12" font-weight="600" fill="#1f2328" style="font-variant-numeric: tabular-nums">70.1</text>
+<path d="M620.0,118.0 h64.3 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-64.3 z" fill="#c07a0c"/>
+<text x="694.3" y="129.5" font-size="12" font-weight="600" fill="#1f2328" style="font-variant-numeric: tabular-nums">2.51</text>
+<text x="0" y="161.5" font-size="13" font-weight="600" fill="#1f2328">Visk Danglish Large</text>
+<path d="M214.0,150.0 h214.4 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-214.4 z" fill="#c07a0c"/>
+<text x="438.4" y="161.5" font-size="12" font-weight="600" fill="#1f2328" style="font-variant-numeric: tabular-nums">65.4</text>
+<path d="M620.0,150.0 h72.2 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-72.2 z" fill="#c07a0c"/>
+<text x="702.2" y="161.5" font-size="12" font-weight="600" fill="#1f2328" style="font-variant-numeric: tabular-nums">2.80</text>
+<text x="0" y="193.5" font-size="13" font-weight="400" fill="#59636e">Whisper large-v3</text>
+<path d="M214.0,182.0 h178.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-178.7 z" fill="#868d97"/>
+<text x="402.7" y="193.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">54.7</text>
+<path d="M620.0,182.0 h134.2 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-134.2 z" fill="#868d97"/>
+<text x="764.2" y="193.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">5.08</text>
+<text x="0" y="225.5" font-size="13" font-weight="400" fill="#59636e">Whisper large-v3-turbo</text>
+<path d="M214.0,214.0 h175.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-175.7 z" fill="#868d97"/>
+<text x="399.7" y="225.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">53.8</text>
+<path d="M620.0,214.0 h152.4 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-152.4 z" fill="#868d97"/>
+<text x="782.4" y="225.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">5.75</text>
+<text x="0" y="257.5" font-size="13" font-weight="400" fill="#59636e">Hviske v6</text>
+<path d="M214.0,246.0 h166.3 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-166.3 z" fill="#868d97"/>
+<text x="390.3" y="257.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">51.0</text>
+<path d="M620.0,246.0 h127.4 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-127.4 z" fill="#868d97"/>
+<text x="757.4" y="257.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">4.83</text>
+<text x="0" y="289.5" font-size="13" font-weight="400" fill="#59636e">Hviske v5.3</text>
+<path d="M214.0,278.0 h142.3 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-142.3 z" fill="#868d97"/>
+<text x="366.3" y="289.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">43.8</text>
+<path d="M620.0,278.0 h225.6 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-225.6 z" fill="#868d97"/>
+<text x="855.6" y="289.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">8.44</text>
+<text x="0" y="321.5" font-size="13" font-weight="400" fill="#59636e">Edda v0.2 large</text>
+<path d="M214.0,310.0 h117.9 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-117.9 z" fill="#868d97"/>
+<text x="341.9" y="321.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">36.5</text>
+<path d="M620.0,310.0 h186.9 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-186.9 z" fill="#868d97"/>
+<text x="816.9" y="321.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">7.02</text>
+<text x="0" y="353.5" font-size="13" font-weight="400" fill="#59636e">Edda v0.2</text>
+<path d="M214.0,342.0 h109.2 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-109.2 z" fill="#868d97"/>
+<text x="333.2" y="353.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">33.9</text>
+<path d="M620.0,342.0 h180.7 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-180.7 z" fill="#868d97"/>
+<text x="810.7" y="353.5" font-size="12" font-weight="400" fill="#59636e" style="font-variant-numeric: tabular-nums">6.79</text>
+</g></svg>

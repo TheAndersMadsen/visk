@@ -1,0 +1,765 @@
+{
+  "entries": [
+    {
+      "kind": "fuzzy",
+      "text": "Codictate",
+      "source": "manual"
+    },
+    {
+      "kind": "fuzzy",
+      "text": "DGX Spark",
+      "source": "manual"
+    },
+    {
+      "kind": "fuzzy",
+      "text": "Apple Silicon",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "co dictate",
+      "text": "Codictate",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "code dictate",
+      "text": "Codictate",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "dotspeak",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "dot speak",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "dodsberg",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "doddsberg",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "dootspark",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "doodspark",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "godspeak",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "dot spiegel",
+      "text": "Dotspeak",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pulverikvast",
+      "text": "pull request",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pulverig kvast",
+      "text": "pull request",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pull rikvest",
+      "text": "pull request",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pulrequest",
+      "text": "pull request",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "github",
+      "text": "GitHub",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "git hub",
+      "text": "GitHub",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "git-hub",
+      "text": "GitHub",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "get hub",
+      "text": "GitHub",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "gitlab",
+      "text": "GitLab",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "git lab",
+      "text": "GitLab",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "kubernetes",
+      "text": "Kubernetes",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "kubernetis",
+      "text": "Kubernetes",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "kuberneties",
+      "text": "Kubernetes",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "kuber netes",
+      "text": "Kubernetes",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "typescript",
+      "text": "TypeScript",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "type script",
+      "text": "TypeScript",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "javascript",
+      "text": "JavaScript",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "java script",
+      "text": "JavaScript",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pytorch",
+      "text": "PyTorch",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "py torch",
+      "text": "PyTorch",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pie torch",
+      "text": "PyTorch",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "pajtorch",
+      "text": "PyTorch",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "tailscale",
+      "text": "Tailscale",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "tail scale",
+      "text": "Tailscale",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "tail-scale",
+      "text": "Tailscale",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "anthropic",
+      "text": "Anthropic",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "antropic",
+      "text": "Anthropic",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "openai",
+      "text": "OpenAI",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "open ai",
+      "text": "OpenAI",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "open a i",
+      "text": "OpenAI",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "hugging face",
+      "text": "Hugging Face",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "huggingface",
+      "text": "Hugging Face",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "hugging-face",
+      "text": "Hugging Face",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "hugin face",
+      "text": "Hugging Face",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chatgpt",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chat gpt",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chat-gpt",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chat g p t",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "tep gp",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chatgp",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chat kapitalet",
+      "text": "ChatGPT",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "chatgpt kodeks",
+      "text": "ChatGPT Codex",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "claude code",
+      "text": "Claude Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "clod code",
+      "text": "Claude Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "cloud code",
+      "text": "Claude Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "claud code",
+      "text": "Claude Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "claudecode",
+      "text": "Claude Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "claude-code",
+      "text": "Claude Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "clort",
+      "text": "Claude",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "antigravity",
+      "text": "Antigravity",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "anti gravity",
+      "text": "Antigravity",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "postgresql",
+      "text": "PostgreSQL",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "postgre sql",
+      "text": "PostgreSQL",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "postgressql",
+      "text": "PostgreSQL",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "clickhouse",
+      "text": "ClickHouse",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "click house",
+      "text": "ClickHouse",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "cloudflare",
+      "text": "Cloudflare",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "cloud flare",
+      "text": "Cloudflare",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "terraform",
+      "text": "Terraform",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "terform",
+      "text": "Terraform",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "terra form",
+      "text": "Terraform",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "next.js",
+      "text": "Next.js",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "next js",
+      "text": "Next.js",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "nextjs",
+      "text": "Next.js",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "next-js",
+      "text": "Next.js",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "macos",
+      "text": "macOS",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "mac os",
+      "text": "macOS",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "mac-os",
+      "text": "macOS",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "iphone",
+      "text": "iPhone",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "i phone",
+      "text": "iPhone",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "macbook",
+      "text": "MacBook",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "mac book",
+      "text": "MacBook",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "fastapi",
+      "text": "FastAPI",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "fast api",
+      "text": "FastAPI",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "fast-api",
+      "text": "FastAPI",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "deepseek",
+      "text": "DeepSeek",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "deep seek",
+      "text": "DeepSeek",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "supabase",
+      "text": "Supabase",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "supa base",
+      "text": "Supabase",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "langchain",
+      "text": "LangChain",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "lang chain",
+      "text": "LangChain",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "superwhisper",
+      "text": "Superwhisper",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "super whisper",
+      "text": "Superwhisper",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "elevenlabs",
+      "text": "ElevenLabs",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "eleven labs",
+      "text": "ElevenLabs",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "openrouter",
+      "text": "OpenRouter",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "open router",
+      "text": "OpenRouter",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "graphql",
+      "text": "GraphQL",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "graph ql",
+      "text": "GraphQL",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "webassembly",
+      "text": "WebAssembly",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "web assembly",
+      "text": "WebAssembly",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "powershell",
+      "text": "PowerShell",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "power shell",
+      "text": "PowerShell",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "linkedin",
+      "text": "LinkedIn",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "linked in",
+      "text": "LinkedIn",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "vllm",
+      "text": "vLLM",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "whisper.cpp",
+      "text": "whisper.cpp",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "whisper cpp",
+      "text": "whisper.cpp",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "webhugtrigger",
+      "text": "webhook-trigger",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "røykastlogene",
+      "text": "Raycast-loggene",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "raukastloggene",
+      "text": "Raycast-loggene",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "deploiement",
+      "text": "deployment",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "diplomant",
+      "text": "deployment",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "gepu",
+      "text": "GPU",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "standupting",
+      "text": "standup meeting",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "danutmelding",
+      "text": "standup meeting",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "stand-up-meeting",
+      "text": "standup meeting",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "t3 code",
+      "text": "T3 Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "t3code",
+      "text": "T3 Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "t-3 code",
+      "text": "T3 Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "t 3 code",
+      "text": "T3 Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "te tre code",
+      "text": "T3 Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "ti tre code",
+      "text": "T3 Code",
+      "source": "manual"
+    },
+    {
+      "kind": "replacement",
+      "from": "t3 tools",
+      "text": "T3 Tools",
+      "source": "manual"
+    }
+  ],
+  "autoLearn": true,
+  "candidates": []
+}

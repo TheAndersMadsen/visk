@@ -1,0 +1,134 @@
+name: ViskIOS
+options:
+  bundleIdPrefix: com.anders.visk
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "27.0"
+  generateEmptyDirectories: false
+  groupSortPosition: top
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""   # set your own Apple team ID
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  ViskCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/ViskCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anders.visk.ios.core
+        MACH_O_TYPE: staticlib
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: YES
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+
+  ViskKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/ViskKeyboard
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+    dependencies:
+      - target: ViskCore
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anders.visk.ios.keyboard
+        PRODUCT_DISPLAY_NAME: "Visk"
+        INFOPLIST_FILE: Sources/ViskKeyboard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/ViskKeyboard/ViskKeyboard.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+  ViskLiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/ViskLiveActivity
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+    dependencies:
+      - target: ViskCore
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anders.visk.ios.liveactivity
+        PRODUCT_DISPLAY_NAME: "Visk Live Activity"
+        INFOPLIST_FILE: Sources/ViskLiveActivity/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/ViskLiveActivity/ViskLiveActivity.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+  ViskApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/ViskApp
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+    dependencies:
+      - target: ViskCore
+        embed: false
+      - target: ViskKeyboard
+        embed: true
+      - target: ViskLiveActivity
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anders.visk.ios
+        PRODUCT_DISPLAY_NAME: "Visk"
+        INFOPLIST_FILE: Sources/ViskApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/ViskApp/ViskApp.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+
+schemes:
+  ViskApp:
+    build:
+      targets:
+        ViskCore: all
+        ViskKeyboard: all
+        ViskLiveActivity: all
+        ViskApp: all
+    run:
+      config: Debug
+  ViskKeyboard:
+    build:
+      targets:
+        ViskCore: all
+        ViskKeyboard: all
+    run:
+      config: Debug

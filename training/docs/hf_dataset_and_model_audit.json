@@ -1,0 +1,1269 @@
+{
+  "audit_metadata": {
+    "generated_at_utc": "2026-12-17T13:47:39.447069+00:00",
+    "host": "md-dgx",
+    "venv": "~/danglish-asr/.venv",
+    "verified_runtime_versions": {
+      "python": "3.12.3",
+      "datasets": "5.2.0",
+      "transformers": "5.27.1",
+      "huggingface_hub": "2.8.0",
+      "pyarrow": "26.0.1",
+      "torch": "2.15.0+cu132",
+      "torchaudio": "2.11.1+cu132",
+      "torchcodec": "1.0.0+cu132",
+      "soundfile": "0.14.0",
+      "edge_tts": "7.4.2"
+    },
+    "host_resources": {
+      "gpu": "NVIDIA GB10 (unified memory)",
+      "ram_total_gib": 121,
+      "ram_used_gib_at_audit": 51,
+      "ram_available_gib_at_audit": 69,
+      "nvme_free": "2.0T",
+      "vram_budget_for_judge_and_tts_gb": 30
+    },
+    "critical_api_notes": {
+      "datasets_5x_audio_decoding": "In datasets 4.x/5.x with torchcodec installed, default Audio decoding returns a torchcodec AudioDecoder object (call row['audio'].get_all_samples() -> .data, .sample_rate), NOT a {'array', 'sampling_rate'} dict. For portable, fast, zero-torchcodec decoding across all parquet ASR datasets (including syvai/danish-asr-unified whose parquet stores raw struct<bytes, path>), use ds.cast_column('audio', Audio(decode=False)) and soundfile.read(io.BytesIO(row['audio']['bytes']), dtype='float32').",
+      "no_refs_convert_parquet_needed_on_main": "ALL audited public datasets (google/fleurs, facebook/voxpopuli, openslr/librispeech_asr, edinburghcstr/ami, MLCommons/peoples_speech, PolyAI/minds14, edinburghcstr/edacc, distil-whisper/earnings22, fixie-ai/common_voice_17_0) are now pure native parquet on main (zero .py loading scripts). In fact, passing revision='refs/convert/parquet' to google/fleurs FAILS in datasets 5.2.0 because BuilderConfig 'da_dk' is only defined in main's README YAML.",
+      "hviske_v6_transformers_5x_bug": "syvai/hviske-v6 defines _tied_weights_keys = ['llm.lm_head.weight'] (list, transformers 4.x syntax) in modeling_whisper_qwen.py, which crashes transformers 5.27.1 post_init() with AttributeError: 'list' object has no attribute 'keys'. Verified 1-line runtime fix: patch cls._tied_weights_keys = {'llm.lm_head.weight': 'llm.model.embed_tokens.weight'} before instantiation/from_pretrained. Also processing_whisper_qwen.py is NOT in auto_map (download separately or import HviskeASR from it).",
+      "hviske_v53_transformers_5x_note": "syvai/hviske-v5.3 is UNGATED and explicitly handles transformers >= 5.3 StaticCache changes internally, but CohereAsrForConditionalGeneration does not directly subclass GenerationMixin. Always load via AutoModelForSpeechSeq2Seq.from_pretrained('syvai/hviske-v5.3', trust_remote_code=True) so transformers auto-injects GenerationMixin.",
+      "anti_leakage_warning": "syvai/danish-asr-unified contains google/fleurs in shard data/train-00691.parquet (2,857 rows, 8.64h) and cv17 in data/train-00689..00690.parquet. Exclude shard 00691 from training when evaluating on google/fleurs da_dk!"
+    }
+  },
+  "danish_asr_datasets": {
+    "syvai/danish-asr-verified": {
+      "exists": true,
+      "gated": false,
+      "license": "other",
+      "repo_sha": "6cd9bf5e1f02",
+      "format": "native_parquet_metadata_only",
+      "contains_audio": false,
+      "joins_to": {
+        "repo_id": "syvai/danish-asr-unified",
+        "pinned_revision": "5a3a49ee981baab6e1e37ddd2c45f9943c27d08f",
+        "join_keys": [
+          "src_file",
+          "src_row",
+          "key"
+        ],
+        "key_format": "dau:<file_idx>:<row_idx>"
+      },
+      "configs": [
+        "default"
+      ],
+      "splits": {
+        "train": {
+          "num_rows": 3413007,
+          "parquet_shards": 684,
+          "total_size_gb": 0.797,
+          "shard_range": "data/train-00000.parquet .. data/train-00683.parquet"
+        }
+      },
+      "columns": [
+        {
+          "name": "key",
+          "dtype": "string"
+        },
+        {
+          "name": "src_file",
+          "dtype": "string"
+        },
+        {
+          "name": "src_row",
+          "dtype": "int32"
+        },
+        {
+          "name": "text",
+          "dtype": "string",
+          "desc": "Original reference transcript"
+        },
+        {
+          "name": "teacher_text",
+          "dtype": "string",
+          "desc": "syv-transcribe ensemble (hviske-v5.3 + hviske-v5 ROVER) transcript"
+        },
+        {
+          "name": "verified",
+          "dtype": "bool",
+          "desc": "True when normalized ensemble output == normalized reference"
+        },
+        {
+          "name": "wer_teacher_vs_ref",
+          "dtype": "float32"
+        },
+        {
+          "name": "cer_teacher_vs_ref",
+          "dtype": "float32",
+          "desc": "Preferred quality signal for Danish due to compound words"
+        },
+        {
+          "name": "source",
+          "dtype": "string"
+        },
+        {
+          "name": "duration_s",
+          "dtype": "float32"
+        },
+        {
+          "name": "teacher_avg_logprob",
+          "dtype": "float32"
+        }
+      ],
+      "source_values_and_quality_stats": {
+        "voxpopuli": {
+          "verified_shards": "data/train-00000..00348.parquet",
+          "unified_shards": "data/train-00000..00354.parquet (349 shards, 202.91 GB)",
+          "verified_rate_sampled": 0.0833,
+          "cer_le_005_rate_sampled": 0.5561,
+          "cer_le_010_rate_sampled": 0.7296
+        },
+        "nota": {
+          "verified_shards": "data/train-00348..00361.parquet",
+          "unified_shards": "data/train-00354..00367.parquet (14 shards, 3.38 GB)",
+          "verified_rate_sampled": 0.7323,
+          "cer_le_005_rate_sampled": 0.9025,
+          "cer_le_010_rate_sampled": 0.9349
+        },
+        "ftspeech": {
+          "verified_shards": "data/train-00361..00555.parquet",
+          "unified_shards": "data/train-00367..00563.parquet (195 shards, 30.80 GB)",
+          "verified_rate_sampled": 0.486,
+          "cer_le_005_rate_sampled": 0.7367,
+          "cer_le_010_rate_sampled": 0.8683
+        },
+        "coral_read_aloud": {
+          "verified_shards": "data/train-00555..00615.parquet (EXACT full scan)",
+          "unified_shards": "data/train-00563..00623.parquet (61 shards, 9.313 GB)",
+          "exact_rows": 299253,
+          "exact_hours": 521.44,
+          "verified_rate": 0.7921,
+          "cer_le_005_rate": 0.9453,
+          "cer_le_010_rate": 0.9834
+        },
+        "coral_conversation": {
+          "verified_shards": "data/train-00615..00645.parquet (EXACT full scan)",
+          "unified_shards": "data/train-00623..00653.parquet (31 shards, 2.364 GB)",
+          "exact_rows": 145642,
+          "exact_hours": 143.35,
+          "verified_rate": 0.4267,
+          "cer_le_005_rate": 0.5733,
+          "cer_le_010_rate": 0.715
+        },
+        "nst_da": {
+          "verified_shards": "data/train-00645..00681.parquet (EXACT full scan)",
+          "unified_shards": "data/train-00653..00689.parquet (37 shards, 4.429 GB)",
+          "exact_rows": 182601,
+          "exact_hours": 238.67,
+          "verified_rate": 0.6663,
+          "cer_le_005_rate": 0.8126,
+          "cer_le_010_rate": 0.8804
+        },
+        "cv17": {
+          "verified_shards": "data/train-00681..00682.parquet (EXACT full scan)",
+          "unified_shards": "data/train-00689..00690.parquet (2 shards, 0.143 GB)",
+          "exact_rows": 3484,
+          "exact_hours": 4.07,
+          "verified_rate": 0.7012,
+          "cer_le_005_rate": 0.853
+        },
+        "fleurs": {
+          "verified_shards": "data/train-00683.parquet (EXACT full scan)",
+          "unified_shards": "data/train-00691.parquet (1 shard, 1.826 GB)",
+          "exact_rows": 2857,
+          "exact_hours": 8.64,
+          "verified_rate": 0.4116,
+          "cer_le_005_rate": 0.8446,
+          "leakage_warning": "DO NOT TRAIN ON THIS SHARD when benchmarking on google/fleurs da_dk!"
+        }
+      },
+      "sample_row": {
+        "key": "dau:00620:000000",
+        "src_file": "data/train-00628.parquet",
+        "src_row": 0,
+        "text": "Så er det jo vildt hvor lidt der nogle gange skal til for at noget bliver indbydende og noget som man faktisk har lyst t...",
+        "teacher_text": "Så er det jo vildt hvor lidt der nogle gange skal til for at noget bliver indbydende og noget som man faktisk har lyst t...",
+        "verified": true,
+        "wer_teacher_vs_ref": 0.0,
+        "cer_teacher_vs_ref": 0.0,
+        "source": "coral_conversation",
+        "duration_s": 6.429999828338623,
+        "teacher_avg_logprob": -0.00840177945792675
+      },
+      "load_snippet": "load_dataset('syvai/danish-asr-verified', data_files=[f'data/train-{i:05d}.parquet' for i in range(615, 646)], split='train')"
+    },
+    "syvai/danish-asr-unified": {
+      "exists": true,
+      "gated": false,
+      "license": "cc-by-4.0",
+      "repo_sha": "5a3a49ee981baab6e1e37ddd2c45f9943c27d08f",
+      "format": "native_parquet_with_16khz_mono_ogg_vorbis",
+      "configs": [
+        "default"
+      ],
+      "splits": {
+        "train": {
+          "num_rows": 3414589,
+          "parquet_shards": 684,
+          "total_size_gb": 254.12,
+          "shard_range": "data/train-00000.parquet .. data/train-00691.parquet",
+          "missing_shard_indices": [
+            27,
+            168,
+            283,
+            284,
+            291,
+            305,
+            513,
+            532
+          ]
+        }
+      },
+      "columns": [
+        "text",
+        "audio",
+        "source"
+      ],
+      "audio_format_note": "Audio column stores raw struct<bytes: binary, path: string> containing 16 kHz mono OGG Vorbis. Decode directly via soundfile.read(io.BytesIO(row['audio']['bytes']), dtype='float32').",
+      "targeted_download_without_16k_hours": {
+        "coral_conversation_only": {
+          "data_files": [
+            "data/train-00623.parquet",
+            "data/train-00624.parquet",
+            "data/train-00625.parquet",
+            "data/train-00626.parquet",
+            "data/train-00627.parquet",
+            "data/train-00628.parquet",
+            "data/train-00629.parquet",
+            "data/train-00630.parquet",
+            "data/train-00631.parquet",
+            "data/train-00632.parquet",
+            "data/train-00633.parquet",
+            "data/train-00634.parquet",
+            "data/train-00635.parquet",
+            "data/train-00636.parquet",
+            "data/train-00637.parquet",
+            "data/train-00638.parquet",
+            "data/train-00639.parquet",
+            "data/train-00640.parquet",
+            "data/train-00641.parquet",
+            "data/train-00642.parquet",
+            "data/train-00643.parquet",
+            "data/train-00644.parquet",
+            "data/train-00645.parquet",
+            "data/train-00646.parquet",
+            "data/train-00647.parquet",
+            "data/train-00648.parquet",
+            "data/train-00649.parquet",
+            "data/train-00650.parquet",
+            "data/train-00651.parquet",
+            "data/train-00652.parquet",
+            "data/train-00653.parquet"
+          ],
+          "shard_count": 31,
+          "download_size_gb": 2.364,
+          "exact_rows": 145642,
+          "exact_hours": 143.35,
+          "note": "Boundary shards 00623 and 00653 contain a mix with adjacent source; filter row['source'] == 'coral_conversation' after loading."
+        },
+        "coral_read_aloud_only": {
+          "data_files": [
+            "data/train-00563.parquet",
+            "data/train-00564.parquet",
+            "data/train-00565.parquet",
+            "data/train-00566.parquet",
+            "data/train-00567.parquet",
+            "data/train-00568.parquet",
+            "data/train-00569.parquet",
+            "data/train-00570.parquet",
+            "data/train-00571.parquet",
+            "data/train-00572.parquet",
+            "data/train-00573.parquet",
+            "data/train-00574.parquet",
+            "data/train-00575.parquet",
+            "data/train-00576.parquet",
+            "data/train-00577.parquet",
+            "data/train-00578.parquet",
+            "data/train-00579.parquet",
+            "data/train-00580.parquet",
+            "data/train-00581.parquet",
+            "data/train-00582.parquet",
+            "data/train-00583.parquet",
+            "data/train-00584.parquet",
+            "data/train-00585.parquet",
+            "data/train-00586.parquet",
+            "data/train-00587.parquet",
+            "data/train-00588.parquet",
+            "data/train-00589.parquet",
+            "data/train-00590.parquet",
+            "data/train-00591.parquet",
+            "data/train-00592.parquet",
+            "data/train-00593.parquet",
+            "data/train-00594.parquet",
+            "data/train-00595.parquet",
+            "data/train-00596.parquet",
+            "data/train-00597.parquet",
+            "data/train-00598.parquet",
+            "data/train-00599.parquet",
+            "data/train-00600.parquet",
+            "data/train-00601.parquet",
+            "data/train-00602.parquet",
+            "data/train-00603.parquet",
+            "data/train-00604.parquet",
+            "data/train-00605.parquet",
+            "data/train-00606.parquet",
+            "data/train-00607.parquet",
+            "data/train-00608.parquet",
+            "data/train-00609.parquet",
+            "data/train-00610.parquet",
+            "data/train-00611.parquet",
+            "data/train-00612.parquet",
+            "data/train-00613.parquet",
+            "data/train-00614.parquet",
+            "data/train-00615.parquet",
+            "data/train-00616.parquet",
+            "data/train-00617.parquet",
+            "data/train-00618.parquet",
+            "data/train-00619.parquet",
+            "data/train-00620.parquet",
+            "data/train-00621.parquet",
+            "data/train-00622.parquet",
+            "data/train-00623.parquet"
+          ],
+          "shard_count": 61,
+          "download_size_gb": 9.313,
+          "exact_rows": 299253,
+          "exact_hours": 521.44,
+          "note": "Boundary shards 00563 and 00623 contain a mix with adjacent source; filter row['source'] == 'coral_read_aloud' after loading."
+        },
+        "nota_broadcast_only": {
+          "data_files": [
+            "data/train-00354.parquet",
+            "data/train-00355.parquet",
+            "data/train-00356.parquet",
+            "data/train-00357.parquet",
+            "data/train-00358.parquet",
+            "data/train-00359.parquet",
+            "data/train-00360.parquet",
+            "data/train-00361.parquet",
+            "data/train-00362.parquet",
+            "data/train-00363.parquet",
+            "data/train-00364.parquet",
+            "data/train-00365.parquet",
+            "data/train-00366.parquet",
+            "data/train-00367.parquet"
+          ],
+          "shard_count": 14,
+          "download_size_gb": 3.377,
+          "note": "High-quality Danish broadcast speech (73.2% verified, 90.2% CER<=0.05). Filter row['source'] == 'nota'."
+        }
+      },
+      "sample_row": {
+        "text": "Så er det jo vildt hvor lidt der nogle gange skal til for at noget bliver indbydende og noget som man faktisk har lyst t...",
+        "audio": {
+          "path": "0.ogg",
+          "bytes_len": 32483
+        },
+        "source": "coral_conversation"
+      },
+      "load_snippet": "load_dataset('syvai/danish-asr-unified', data_files=[f'data/train-{i:05d}.parquet' for i in range(623, 654)], split='train', streaming=True).filter(lambda x: x['source'] == 'coral_conversation')"
+    },
+    "CoRal-project/coral-v3": {
+      "exists": true,
+      "official_coral_v3_repo": true,
+      "gated": "auto",
+      "token_currently_approved": false,
+      "access_status": "HTTP 403 - auto-approved after accepting license form at https://huggingface.co/datasets/CoRal-project/coral-v3",
+      "license": "openrail",
+      "total_size_gb": 196.563,
+      "parquet_shards": 450,
+      "configs": {
+        "conversation": {
+          "columns": [
+            "id_conversation",
+            "location",
+            "location_roomdim",
+            "noise_level",
+            "noise_type",
+            "id_speaker",
+            "age",
+            "gender",
+            "dialect",
+            "country_birth",
+            "education",
+            "occupation",
+            "overlap",
+            "text",
+            "audio"
+          ],
+          "splits": {
+            "train": {
+              "num_rows": 147249,
+              "parquet_files": 114,
+              "parquet_gb": 34.741
+            },
+            "val": {
+              "num_rows": 1890,
+              "parquet_files": 2,
+              "parquet_gb": 0.451
+            },
+            "test": {
+              "num_rows": 8438,
+              "parquet_files": 6,
+              "parquet_gb": 1.643
+            }
+          }
+        },
+        "read_aloud": {
+          "columns": [
+            "id_recording",
+            "id_sentence",
+            "id_speaker",
+            "id_validator",
+            "text",
+            "location",
+            "location_roomdim",
+            "noise_level",
+            "noise_type",
+            "source_url",
+            "age",
+            "gender",
+            "dialect",
+            "country_birth",
+            "education",
+            "occupation",
+            "validated",
+            "audio",
+            "asr_prediction",
+            "asr_label",
+            "asr_validation_model",
+            "asr_wer",
+            "asr_cer"
+          ],
+          "splits": {
+            "train": {
+              "num_rows": 299255,
+              "parquet_files": 313,
+              "parquet_gb": 153.613
+            },
+            "val": {
+              "num_rows": 2047,
+              "parquet_files": 3,
+              "parquet_gb": 1.033
+            },
+            "test": {
+              "num_rows": 9122,
+              "parquet_files": 12,
+              "parquet_gb": 5.082
+            }
+          }
+        }
+      },
+      "workaround_and_usage": "Train splits (147k conv + 299k read) are ALREADY available ungated in syvai/danish-asr-unified (only 2.36 GB + 9.31 GB in OGG Vorbis!). However, for official val/test benchmark splits (and speaker/dialect/overlap metadata), user should click 'Agree and access repository' on CoRal-project/coral-v3 (instant auto-approval).",
+      "load_snippet_after_approval": "load_dataset('CoRal-project/coral-v3', 'conversation', split='test', token=HF_TOKEN)"
+    },
+    "alexandrainst/coral": {
+      "exists": true,
+      "note": "Older v1 CoRal repo (read_aloud only: 228,960 train / 1,991 val / 8,000 test; no conversation split). Superseded by CoRal-project/coral-v3. Also gated: auto (HTTP 403).",
+      "alexandrainst/coral-v3_exists": false
+    },
+    "google/fleurs": {
+      "exists": true,
+      "gated": false,
+      "format": "native_parquet_on_main",
+      "py_files": [],
+      "live_tested_datasets_5_2_0": true,
+      "refs_convert_parquet_warning": "DO NOT pass revision='refs/convert/parquet'! Fails with ValueError: BuilderConfig 'da_dk' not found. Load directly from main.",
+      "columns": [
+        "id",
+        "num_samples",
+        "path",
+        "audio",
+        "transcription",
+        "raw_transcription",
+        "gender",
+        "lang_id",
+        "language",
+        "lang_group_id"
+      ],
+      "configs_audited": {
+        "da_dk": {
+          "train": {
+            "num_rows": 2465,
+            "parquet_mb": 1697.7
+          },
+          "validation": {
+            "num_rows": 395,
+            "parquet_mb": 263.0
+          },
+          "test": {
+            "num_rows": 930,
+            "parquet_mb": 660.4
+          }
+        },
+        "en_us": {
+          "train": {
+            "num_rows": 2602,
+            "parquet_mb": 1721.5
+          },
+          "validation": {
+            "num_rows": 394,
+            "parquet_mb": 236.5
+          },
+          "test": {
+            "num_rows": 647,
+            "parquet_mb": 401.7
+          }
+        }
+      },
+      "sample_da_dk": {
+        "id": 1908,
+        "num_samples": 81600,
+        "path": "/root/.cache/huggingface/datasets/downloads/extracted/b042994c6d5a00a9a78be9eaa4f8ce9aea9ea405984d6facc3f741c0719b73f7/1...",
+        "audio": {
+          "path": "10016401698104160032.wav",
+          "bytes_len": 326458
+        },
+        "transcription": "dette er en vigtig måde at skelne mellem nogle verber og objektiver",
+        "raw_transcription": "Dette er en vigtig måde at skelne mellem nogle verber og objektiver",
+        "gender": 0,
+        "lang_id": 16,
+        "language": "Danish",
+        "lang_group_id": 0
+      },
+      "sample_en_us": {
+        "id": 1904,
+        "num_samples": 168960,
+        "path": "/root/.cache/huggingface/datasets/downloads/extracted/c1f800f589e8620259b20348084c6627f8cc8ff980b764a9b6aebe9d882f3f0d/1...",
+        "audio": {
+          "path": "1003119935936341070.wav",
+          "bytes_len": 675898
+        },
+        "transcription": "however due to the slow communication channels styles in the west could lag behind by 25 to 30 year",
+        "raw_transcription": "However, due to the slow communication channels, styles in the west could lag behind by 25 to 30 year.",
+        "gender": 0,
+        "lang_id": 19,
+        "language": "English",
+        "lang_group_id": 0
+      },
+      "load_snippet": "load_dataset('google/fleurs', 'da_dk', split='test').cast_column('audio', Audio(decode=False))"
+    },
+    "bonus_ungated_danish_parquet_datasets": {
+      "fixie-ai/common_voice_17_0 (da)": {
+        "gated": false,
+        "format": "native_parquet",
+        "splits": {
+          "train": {
+            "rows": 3484,
+            "gb": 0.083
+          },
+          "validation": {
+            "rows": 2105,
+            "gb": 0.056
+          },
+          "test": {
+            "rows": 2530,
+            "gb": 0.066
+          }
+        },
+        "note": "Ungated pure-parquet mirror of Common Voice 17 Danish (official Danish ASR leaderboard benchmark test set!)."
+      },
+      "alexandrainst/ftspeech": {
+        "gated": false,
+        "format": "native_parquet",
+        "splits": {
+          "train": 995677,
+          "dev_balanced": 2601,
+          "dev_other": 7595,
+          "test_balanced": 5534,
+          "test_other": 5837
+        },
+        "note": "Official ungated FTSpeech benchmark including test_balanced (5,534 rows) used on Danish ASR leaderboard."
+      }
+    }
+  },
+  "english_and_accented_asr_datasets": {
+    "facebook/voxpopuli": {
+      "exists": true,
+      "gated": false,
+      "format": "native_parquet_on_main",
+      "py_files": [],
+      "live_tested_datasets_5_2_0": true,
+      "columns": [
+        "audio_id",
+        "language",
+        "audio",
+        "raw_text",
+        "normalized_text",
+        "gender",
+        "speaker_id",
+        "is_gold_transcript",
+        "accent"
+      ],
+      "configs_audited": {
+        "en_accented": {
+          "splits": {
+            "test": {
+              "num_rows": 8387,
+              "parquet_gb": 4.947
+            }
+          },
+          "note": "European Parliament L2/accented English (includes Danish/Nordic/European accents!). Pure parquet on main."
+        },
+        "en": {
+          "splits": {
+            "train": {
+              "num_rows": 182482,
+              "parquet_gb": 90.281,
+              "files": 30
+            },
+            "validation": {
+              "num_rows": 1753,
+              "parquet_gb": 0.865,
+              "files": 1
+            },
+            "test": {
+              "num_rows": 1842,
+              "parquet_gb": 0.872,
+              "files": 1
+            }
+          }
+        }
+      },
+      "sample_en_accented": {
+        "audio_id": "20111116-0900-PLENARY-8-en_20111116-16:02:33_0",
+        "language": 16,
+        "audio": {
+          "path": "20111116-0900-PLENARY-8-en_20111116-16:02:33_0.wav",
+          "bytes_len": 531110
+        },
+        "raw_text": "President are the relations of the European union with the United States of America among the most important stabilizing...",
+        "normalized_text": "president are the relations of the european union with the united states of america among the most important stabilizing...",
+        "gender": "na",
+        "speaker_id": "33997",
+        "is_gold_transcript": true,
+        "accent": "en_ro"
+      },
+      "load_snippet": "load_dataset('facebook/voxpopuli', 'en_accented', split='test', streaming=True)"
+    },
+    "openslr/librispeech_asr": {
+      "exists": true,
+      "gated": false,
+      "format": "native_parquet_on_main",
+      "py_files": [],
+      "live_tested_datasets_5_2_0": true,
+      "columns": [
+        "file",
+        "audio",
+        "text",
+        "speaker_id",
+        "chapter_id",
+        "id"
+      ],
+      "configs_audited": {
+        "clean": {
+          "train.100": {
+            "num_rows": 28539,
+            "parquet_gb": 5.992
+          },
+          "train.360": {
+            "num_rows": 104014,
+            "parquet_gb": 21.625
+          },
+          "validation": {
+            "num_rows": 2703,
+            "parquet_gb": 0.318
+          },
+          "test": {
+            "num_rows": 2620,
+            "parquet_gb": 0.326
+          }
+        },
+        "other": {
+          "train.500": {
+            "num_rows": 148688,
+            "parquet_gb": 28.722
+          },
+          "validation": {
+            "num_rows": 2864,
+            "parquet_gb": 0.296
+          },
+          "test": {
+            "num_rows": 2939,
+            "parquet_gb": 0.31
+          }
+        }
+      },
+      "sample_clean_test": {
+        "file": "/home/albert/.cache/huggingface/datasets/downloads/extracted/4a12a5d9e3d43248af424bf5fb40094f2aac834e9c19b34fb91aa912db1...",
+        "audio": {
+          "path": "6930-75918-0000.flac",
+          "bytes_len": 74138
+        },
+        "text": "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
+        "speaker_id": 6930,
+        "chapter_id": 75918,
+        "id": "6930-75918-0000"
+      },
+      "load_snippet": "load_dataset('openslr/librispeech_asr', 'clean', split='train.100', streaming=True)"
+    },
+    "edinburghcstr/ami": {
+      "exists": true,
+      "gated": false,
+      "format": "native_parquet_on_main",
+      "py_files": [],
+      "live_tested_datasets_5_2_0": true,
+      "columns": [
+        "meeting_id",
+        "audio_id",
+        "text",
+        "audio",
+        "begin_time",
+        "end_time",
+        "microphone_id",
+        "speaker_id"
+      ],
+      "configs_audited": {
+        "ihm": {
+          "train": {
+            "num_rows": 108502,
+            "parquet_gb": 11.521,
+            "files": 42
+          },
+          "validation": {
+            "num_rows": 13098,
+            "parquet_gb": 1.471,
+            "files": 5
+          },
+          "test": {
+            "num_rows": 12643,
+            "parquet_gb": 1.204,
+            "files": 4
+          }
+        },
+        "sdm": {
+          "train": {
+            "num_rows": 107319,
+            "parquet_gb": 10.36,
+            "files": 27
+          },
+          "validation": {
+            "num_rows": 13098,
+            "parquet_gb": 1.309,
+            "files": 5
+          },
+          "test": {
+            "num_rows": 12643,
+            "parquet_gb": 1.154,
+            "files": 4
+          }
+        }
+      },
+      "note": "Excellent spontaneous conversational English meetings with rich European/international L2 accents (Edinburgh/TNO/IDIAP); has meeting_id and speaker_id for strict disjoint splitting!",
+      "sample_ihm_val": {
+        "meeting_id": "ES2011a",
+        "audio_id": "AMI_ES2011a_H03_FEE044_0092784_0093052",
+        "text": "BUT LIKE MOBILE PHONES HAVE SCREENS AND THEY'RE CHEAP",
+        "audio": {
+          "path": "dev_ami_es2011a_h03_fee044_0092784_0093052.wav",
+          "bytes_len": 171578
+        },
+        "begin_time": 927.8400268554688,
+        "end_time": 930.52001953125,
+        "microphone_id": "H03",
+        "speaker_id": "FEE044"
+      },
+      "load_snippet": "load_dataset('edinburghcstr/ami', 'ihm', split='train', streaming=True)"
+    },
+    "MLCommons/peoples_speech": {
+      "exists": true,
+      "gated": false,
+      "format": "native_parquet_on_main",
+      "py_files": [],
+      "live_tested_datasets_5_2_0": true,
+      "columns": [
+        "id",
+        "audio",
+        "duration_ms",
+        "text"
+      ],
+      "configs_audited": {
+        "clean": {
+          "train": {
+            "num_rows": 1501271,
+            "parquet_gb": 365.198,
+            "files": 804
+          },
+          "validation": {
+            "num_rows": 18622,
+            "parquet_gb": 2.175,
+            "files": 5
+          },
+          "test": {
+            "num_rows": 34898,
+            "parquet_gb": 3.807,
+            "files": 9
+          }
+        },
+        "microset": {
+          "train": {
+            "num_rows": 336,
+            "parquet_mb": 90.2
+          }
+        }
+      },
+      "note": "Use streaming=True or explicit subset of parquet shards (clean/train is 365 GB across 804 files).",
+      "sample_clean_val": {
+        "id": "Digital_Civic_Underground_Presented_by_Julia_Vallera/Digital_Civic_Underground_Presented_by_Julia_Vallera/Digital_Civic_...",
+        "audio": {
+          "path": "Digital_Civic_Underground_Presented_by_Julia_Vallera_DOT_flac_00140.flac",
+          "bytes_len": 102666
+        },
+        "duration_ms": 5407,
+        "text": "you wanna introduce yourself shanghai with abby at telecom"
+      },
+      "load_snippet": "load_dataset('MLCommons/peoples_speech', 'clean', split='train', streaming=True)"
+    },
+    "PolyAI/minds14": {
+      "exists": true,
+      "gated": false,
+      "format": "native_parquet_on_main",
+      "py_files": [],
+      "live_tested_datasets_5_2_0": true,
+      "columns": [
+        "path",
+        "audio",
+        "transcription",
+        "english_transcription",
+        "intent_class",
+        "lang_id"
+      ],
+      "configs_audited": {
+        "en-GB": {
+          "train": {
+            "num_rows": 592,
+            "parquet_mb": 34.6
+          }
+        },
+        "en-US": {
+          "train": {
+            "num_rows": 563,
+            "parquet_mb": 34.2
+          }
+        },
+        "en-AU": {
+          "train": {
+            "num_rows": 654,
+            "parquet_mb": 37.3
+          }
+        }
+      },
+      "sample_en_gb": {
+        "path": "en-GB~PAY_BILL/60268fc4dc3604f481bcb89c.wav",
+        "audio": {
+          "path": "60268fc4dc3604f481bcb89c.wav",
+          "bytes_len": 66960
+        },
+        "transcription": "I want to pay a bill and I know I want to know how can I use my credit card to do so",
+        "english_transcription": "I want to pay a bill and I know I want to know how can I use my credit card to do so",
+        "intent_class": 13,
+        "lang_id": 3
+      },
+      "load_snippet": "load_dataset('PolyAI/minds14', 'en-GB', split='train')"
+    },
+    "bonus_l2_accented_conversational_english": {
+      "edinburghcstr/edacc": {
+        "exists": true,
+        "gated": false,
+        "format": "native_parquet_on_main",
+        "live_tested_datasets_5_2_0": true,
+        "total_size_gb": 6.47,
+        "columns": [
+          "speaker",
+          "text",
+          "accent",
+          "raw_accent",
+          "gender",
+          "l1",
+          "audio"
+        ],
+        "splits": {
+          "validation": {
+            "num_rows": 9848
+          },
+          "test": {
+            "num_rows": 9289
+          }
+        },
+        "note": "HIGHLY RECOMMENDED: Edinburgh International Accents of English Corpus — spontaneous dyadic conversations across 40+ L1/L2 English accents! Has speaker and l1 columns for clean stratification.",
+        "sample": {
+          "speaker": "EDACC-C06-A",
+          "text": "C ELEVEN DASH P ONE",
+          "accent": "Southern British English",
+          "raw_accent": "English",
+          "gender": "male",
+          "l1": "Southern British English",
+          "audio": {
+            "path": "EDACC-C06-1.wav",
+            "bytes_len": 337324
+          }
+        },
+        "load_snippet": "load_dataset('edinburghcstr/edacc', split='validation')"
+      },
+      "distil-whisper/earnings22": {
+        "exists": true,
+        "gated": false,
+        "format": "native_parquet_on_main",
+        "live_tested_datasets_5_2_0": true,
+        "total_size_gb": 24.13,
+        "columns": [
+          "file_id",
+          "audio",
+          "segment_id",
+          "transcription",
+          "start_ts",
+          "end_ts"
+        ],
+        "configs": {
+          "chunked": {
+            "test": {
+              "num_rows": 57391
+            }
+          },
+          "full": {
+            "test": {
+              "num_rows": 125
+            }
+          }
+        },
+        "note": "Global corporate/tech/financial earnings calls with diverse L1 & L2 English accents and rich domain terminology.",
+        "sample": {
+          "file_id": "4483589",
+          "audio": {
+            "path": "483.wav",
+            "bytes_len": 99876
+          },
+          "segment_id": "483",
+          "transcription": "But happy with what we've been seeing here.",
+          "start_ts": 3089.460205078125,
+          "end_ts": 3091.539794921875
+        },
+        "load_snippet": "load_dataset('distil-whisper/earnings22', 'chunked', split='test', streaming=True)"
+      },
+      "fixie-ai/common_voice_17_0 (en)": {
+        "exists": true,
+        "gated": false,
+        "format": "native_parquet_on_main",
+        "splits": {
+          "train": {
+            "num_rows": 1101170,
+            "parquet_gb": 41.304
+          },
+          "validation": {
+            "num_rows": 16393,
+            "parquet_gb": 7.59
+          },
+          "test": {
+            "num_rows": 16393,
+            "parquet_gb": 7.432
+          }
+        },
+        "note": "Ungated pure-parquet Common Voice 17 English with accent metadata."
+      },
+      "chikingsley/l2-arctic-manual-v5.0-16k": {
+        "exists": true,
+        "gated": false,
+        "format": "native_parquet_on_main",
+        "total_size_gb": 0.28,
+        "note": "Compact 16 kHz L2-ARCTIC non-native English speech corpus."
+      }
+    }
+  },
+  "teacher_and_base_asr_models": {
+    "openai/whisper-large-v3": {
+      "exists": true,
+      "gated": false,
+      "license": "apache-2.0",
+      "params": "1.54B (32 enc / 32 dec)",
+      "architecture": "WhisperForConditionalGeneration",
+      "safetensors_gb": 8.625,
+      "dtype": "float16",
+      "transformers_5x_compatible": true,
+      "role": "Primary English & multilingual Danglish teacher / base model candidate"
+    },
+    "openai/whisper-large-v3-turbo": {
+      "exists": true,
+      "gated": false,
+      "license": "mit",
+      "params": "809M (32 enc / 4 dec)",
+      "architecture": "WhisperForConditionalGeneration",
+      "safetensors_gb": 1.507,
+      "dtype": "float16",
+      "transformers_5x_compatible": true,
+      "role": "Primary fast student/base model for fine-tuning"
+    },
+    "danish-foundation-models/edda-v0.2-large": {
+      "exists": true,
+      "gated": false,
+      "license": "apache-2.0",
+      "base_model": "openai/whisper-large-v3",
+      "params": "1.54B",
+      "architecture": "WhisperForConditionalGeneration",
+      "safetensors_gb": 2.875,
+      "dtype": "float16",
+      "trained_on_transformers_version": "5.10.1",
+      "transformers_5x_compatible": true,
+      "danish_leaderboard_wer": {
+        "mean": 8.65,
+        "coral_conversation": 15.97,
+        "coral_read_aloud": 8.65,
+        "common_voice_da": 5.69,
+        "fleurs_da": 7.13,
+        "ftspeech": 5.8
+      },
+      "role": "TOP Danish teacher (highest overall Danish accuracy, Apache-2.0, native Whisper architecture, zero custom code!)."
+    },
+    "danish-foundation-models/edda-v0.2": {
+      "exists": true,
+      "gated": false,
+      "license": "apache-2.0",
+      "base_model": "openai/whisper-large-v3-turbo",
+      "params": "809M",
+      "architecture": "WhisperForConditionalGeneration",
+      "safetensors_gb": 1.507,
+      "dtype": "float16",
+      "trained_on_transformers_version": "5.10.1",
+      "transformers_5x_compatible": true,
+      "danish_leaderboard_wer": {
+        "mean": 8.79,
+        "coral_conversation": 15.54,
+        "coral_read_aloud": 9.59,
+        "common_voice_da": 5.71,
+        "fleurs_da": 7.34,
+        "ftspeech": 5.77
+      },
+      "role": "BEST conversational Danish teacher (15.54 WER / 8.93 CER on CoRal conv, beats edda-v0.2-large & hviske-v6 on conversation) AND strong warm-start candidate for Whisper-turbo fine-tuning!"
+    },
+    "syvai/hviske-v6": {
+      "exists": true,
+      "gated": false,
+      "license": "cc-by-nc-4.0",
+      "params": "1.24B (RoPE Whisper-large-v3-turbo enc + Qwen3-0.6B dec, stack=4)",
+      "architecture": "WhisperQwenForASR",
+      "safetensors_gb": 2.596,
+      "dtype": "bfloat16",
+      "trained_on_transformers_version": "4.57.6",
+      "danish_leaderboard_wer": {
+        "mean": 10.19,
+        "coral_conversation": 18.26,
+        "coral_read_aloud": 12.43,
+        "common_voice_da": 6.21,
+        "fleurs_da": 8.14,
+        "ftspeech": 5.91
+      },
+      "special_feature": "Controllable casing & punctuation tokens (<|cased|>, <|nocase|>, <|punc|>, <|nopunc|>) via HviskeASR.transcribe(..., cased=True, punctuated=True).",
+      "transformers_5x_compatible": "REQUIRES_1_LINE_PATCH",
+      "caveats": [
+        "BREAKING BUG in transformers 5.27.1: modeling_whisper_qwen.py line 147 defines `_tied_weights_keys = ['llm.lm_head.weight']` (list), crashing `post_init()` -> `get_expanded_tied_weights_keys()` with `AttributeError: 'list' object has no attribute 'keys'`.",
+        "VERIFIED FIX: Before calling `from_pretrained`, fetch the dynamic class via `get_class_from_dynamic_module('modeling_whisper_qwen.WhisperQwenForASR', 'syvai/hviske-v6')` and set `cls._tied_weights_keys = {'llm.lm_head.weight': 'llm.model.embed_tokens.weight'}`. Verified end-to-end with tie_weights(), beam=2 & greedy HviskeASR.transcribe() in transformers 5.27.1!",
+        "NO AutoProcessor in auto_map: AutoProcessor.from_pretrained('syvai/hviske-v6') falls back to Qwen2Tokenizer only. Must download `processing_whisper_qwen.py` via hf_hub_download and import `HviskeASR` (which handles 128-mel LogMel on GPU + silence chunking + style tokens).",
+        "License is CC-BY-NC-4.0 (non-commercial — verify acceptable for your distillation/personal use).",
+        "Danish-only decoder; weak on pure English segments (pair with Whisper-large-v3 in multi-teacher ensemble!)."
+      ]
+    },
+    "syvai/hviske-v5.3": {
+      "exists": true,
+      "gated": false,
+      "license": "cc-by-nc-4.0",
+      "params": "2.0B (Conformer encoder-decoder, Cohere ASR architecture)",
+      "architecture": "CohereAsrForConditionalGeneration",
+      "safetensors_gb": 3.848,
+      "dtype": "bfloat16",
+      "trained_on_transformers_version": "4.57.6 (explicitly patched for transformers >= 5.3 StaticCache)",
+      "coral_v3_test_strict_wer": {
+        "read_aloud": 9.01,
+        "conversation": 19.21,
+        "conv_cer": 11.35
+      },
+      "transformers_5x_compatible": true,
+      "caveats": [
+        "CohereAsrForConditionalGeneration does not directly inherit from GenerationMixin. MUST load via `AutoModelForSpeechSeq2Seq.from_pretrained('syvai/hviske-v5.3', trust_remote_code=True)` (NOT direct class import) so transformers auto-injects GenerationMixin.",
+        "Non-Whisper Conformer architecture -> great architectural diversity for multi-teacher ROVER/LLM reconciliation alongside Edda (Whisper) & Whisper-large-v3!",
+        "License is CC-BY-NC-4.0 (non-commercial)."
+      ]
+    },
+    "bonus_teacher_notes": {
+      "danish-foundation-models/edda-v0.2-duo": "4.382 GB, Apache-2.0, joint decoding of edda-v0.2-large + edda-v0.2 (custom EddaDuoForConditionalGeneration).",
+      "syvai/hviske-v3-conversation": "Gated (auto, HTTP 403), superseded by edda-v0.2 / hviske-v5.3 / hviske-v6."
+    }
+  },
+  "local_llm_judge_candidates": {
+    "budget_constraint_gb": 30,
+    "recommended_top_picks": [
+      {
+        "repo_id": "Qwen/Qwen3-14B-FP8",
+        "license": "apache-2.0",
+        "gated": false,
+        "weights_gb": 15.205,
+        "est_vram_gb_with_kv": 18.0,
+        "architecture": "Qwen3ForCausalLM (FP8 block-128)",
+        "why": "Best balance of Danish+English reasoning, JSON structured output, speed, and generous VRAM headroom (~18 GB << 30 GB). Note Qwen3-14B BF16 is 27.51 GB (tight with KV cache), while FP8 is 15.2 GB and AWQ is 9.29 GB."
+      },
+      {
+        "repo_id": "syvai/danskgpt-v4-12b",
+        "license": "cc-by-4.0",
+        "gated": false,
+        "base_model": "google/gemma-4-12B-it",
+        "weights_gb": 22.249,
+        "est_vram_gb_with_kv": 25.0,
+        "architecture": "Gemma4ForCausalLM (BF16)",
+        "why": "Purpose-built Danish fine-tune of Gemma-4-12B-it! Native Danish idiomatic fluency + strong English for Danglish sentence generation & ASR transcript reconciliation, fits comfortably in <=30 GB BF16. (Note: syvai/danskgpt-v4 does not exist; exact repos are syvai/danskgpt-v4-12b, syvai/danskgpt-v4-31b [57.2 GB], syvai/danskgpt-v5 [58.3 GB])."
+      },
+      {
+        "repo_id": "danish-foundation-models/munin-qwen3.5-9B",
+        "license": "apache-2.0",
+        "gated": false,
+        "base_model": "Qwen/Qwen3.5-9B-Base",
+        "weights_gb": 17.98,
+        "est_vram_gb_with_kv": 20.5,
+        "architecture": "Qwen3_5ForConditionalGeneration (BF16)",
+        "why": "Official Danish Foundation Models post-train of Qwen3.5-9B! Apache-2.0, ultra-fast, <=21 GB BF16."
+      },
+      {
+        "repo_id": "nvidia/Qwen3.6-35B-A3B-NVFP4 (ALREADY CACHED ON md-dgx)",
+        "local_cache_path": "/opt/hf-cache/hub/models--nvidia--Qwen3.6-35B-A3B-NVFP4",
+        "disk_gb": 22.0,
+        "why": "ZERO download required! Already in /opt/hf-cache/hub on md-dgx (along with google/gemma-4-12B at 23 GB). MoE 3B active params = blazing fast token generation in ~22 GB VRAM on GB10 Blackwell NVFP4!"
+      }
+    ],
+    "other_audited_llms": {
+      "Qwen/Qwen2.5-14B-Instruct": {
+        "gated": false,
+        "license": "apache-2.0",
+        "safetensors_gb": 27.511,
+        "fits_30gb_bf16": "tight (~29.5 GB with KV cache; use 4-bit/8-bit or Qwen3-14B-FP8)"
+      },
+      "Qwen/Qwen3-14B": {
+        "gated": false,
+        "license": "apache-2.0",
+        "safetensors_gb": 27.508,
+        "fits_30gb_bf16": "tight (~29.5 GB with KV cache); prefer Qwen/Qwen3-14B-FP8 (15.2 GB) or Qwen/Qwen3-14B-AWQ (9.29 GB)"
+      },
+      "Qwen/Qwen3-30B-A3B-Instruct-2507": {
+        "gated": false,
+        "license": "apache-2.0",
+        "safetensors_gb": 56.873,
+        "fits_30gb_bf16": false
+      },
+      "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8": {
+        "gated": false,
+        "license": "apache-2.0",
+        "safetensors_gb": 29.035,
+        "fits_30gb_bf16": "borderline (~31-32 GB with KV cache; exceeds 30 GB slightly under batching)"
+      },
+      "Qwen/Qwen3.5-27B-FP8": {
+        "gated": false,
+        "license": "apache-2.0",
+        "safetensors_gb": 28.747,
+        "fits_30gb_bf16": "borderline (~31 GB with KV cache)"
+      },
+      "Qwen/Qwen3.5-9B": {
+        "gated": false,
+        "license": "apache-2.0",
+        "safetensors_gb": 17.98,
+        "fits_30gb_bf16": true
+      },
+      "syvai/danskgpt-v4": {
+        "exists": false,
+        "replacement_repos": [
+          "syvai/danskgpt-v4-12b (22.25 GB)",
+          "syvai/danskgpt-v4-31b (57.18 GB)",
+          "syvai/danskgpt-v5 (58.25 GB)"
+        ]
+      }
+    }
+  },
+  "synthetic_danglish_tts_candidates": {
+    "recommended_stack": "Combine (1) ResembleAI/chatterbox Multilingual V3 (local GPU, MIT, 0.5B, da+en + zero-shot Danish speaker cloning from CoRal/podcasts) + (2) Zyphra/ZONOS3-Mini (local GPU, Apache-2.0, 100M active params, 43 langs incl. da+en) + (3) edge-tts MultilingualNeural voices (en-US-Andrew/Ava/Brian/Emma + de-DE-Florian + fr-FR-Remy, live-verified working!) + optionally (4) syvai/plapre-3 for ultra-natural pure Danish + pronunciation-pinned loanwords. Always round-trip filter synthetic audio with Edda+Whisper ASR!",
+    "candidates": {
+      "ResembleAI/chatterbox (Multilingual V3)": {
+        "exists": true,
+        "gated": false,
+        "license": "mit",
+        "params": "0.5B Llama backbone",
+        "v3_weights_gb": 3.2,
+        "total_repo_gb": 12.914,
+        "supports_danish": true,
+        "supports_english": true,
+        "supports_danglish_code_switching": true,
+        "voice_cloning": true,
+        "install": "pip install chatterbox-tts",
+        "note": "BEST local GPU choice for Danglish! Chatterbox Multilingual V3 (t3_mtl23ls_v3.safetensors + s3gen_v3.safetensors + ve.safetensors = ~3.2 GB VRAM) natively supports 23 languages including Danish (language_id='da') and English (language_id='en') with zero-shot speaker cloning from real Danish podcast/CoRal voices! Note outputs carry Resemble Perth watermark (inaudible, does not hurt ASR training; check licensing/intent)."
+      },
+      "Zyphra/ZONOS3-Mini": {
+        "exists": true,
+        "gated": false,
+        "license": "apache-2.0",
+        "params": "100M active params",
+        "supports_danish": true,
+        "supports_english": true,
+        "supports_danglish_code_switching": true,
+        "voice_cloning": true,
+        "note": "Very fast compact local GPU alternative supporting 43 languages including da + en + zero-shot voice cloning + emotion/accent steering under Apache-2.0."
+      },
+      "edge-tts (Microsoft Read Aloud neural voices)": {
+        "installed_in_venv": "edge_tts 7.4.2",
+        "live_test_results_on_md_dgx": {
+          "WORKING_multilingual_voices": [
+            "en-US-AndrewMultilingualNeural (OK - 25.2 KB MP3 on Danglish prompt)",
+            "en-US-AvaMultilingualNeural (OK - 21.9 KB MP3 on Danglish prompt)",
+            "en-US-BrianMultilingualNeural (OK - 26.8 KB MP3)",
+            "en-US-EmmaMultilingualNeural (OK - 25.8 KB MP3)",
+            "de-DE-FlorianMultilingualNeural (OK - 33.0 KB MP3)",
+            "fr-FR-RemyMultilingualNeural (OK - 28.8 KB MP3)"
+          ],
+          "FAILING_voices_at_audit": [
+            "da-DK-ChristelNeural (ConnectionClosedBeforeAudio close code 1006 - failed on both Danglish and pure Danish)",
+            "da-DK-JeppeNeural (ConnectionClosedBeforeAudio close code 1006 - failed on both Danglish and pure Danish)"
+          ]
+        },
+        "caveat": "MultilingualNeural voices work seamlessly right now for Danish+English code-switching (0 GB VRAM!), though Andrew/Ava have slightly non-native Danish prosody compared to native Danish voices, and Microsoft's edge-tts endpoint can intermittently close connections (as seen on da-DK-* voices). Great as a zero-VRAM diversity complement alongside local Chatterbox Multilingual V3!"
+      },
+      "syvai/plapre-3": {
+        "exists": true,
+        "gated": false,
+        "license": "cc-by-4.0",
+        "params": "335M LlamaForCausalLM + Kanade 25 Hz codec (frothywater/kanade-25hz-clean)",
+        "safetensors_gb": 1.248,
+        "dtype_requirement": "MUST run in float32 (lower precision degrades stop tokens)",
+        "supports_danish": true,
+        "supports_english": false,
+        "supports_danglish_code_switching": "LIMITED (Danish-only 8k BPE + Kanade codec; supports up to 10 (word, ref_audio) pronunciation pins for English loanwords/acronyms!)",
+        "intelligibility": "1.67% Edda CER / 4.93% Røst WER / UTMOS 4.08 — highest quality pure Danish TTS available.",
+        "note": "Best for natural Danish prosody and light loanword Danglish via pronunciation pinning, NOT heavy full-clause English code-switching."
+      },
+      "Qwen/Qwen3-TTS": {
+        "exists": false,
+        "actual_repos": [
+          "Qwen/Qwen3-TTS-12Hz-1.7B-Base (4.23 GB)",
+          "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice (4.21 GB)",
+          "Qwen/Qwen3-TTS-12Hz-0.6B-Base (2.34 GB)"
+        ],
+        "supports_danish": false,
+        "supported_languages": [
+          "zh",
+          "en",
+          "ja",
+          "ko",
+          "de",
+          "fr",
+          "ru",
+          "pt",
+          "es",
+          "it"
+        ],
+        "verdict": "NOT SUITABLE FOR DANISH/DANGLISH — Danish (da) is NOT among the 10 supported languages!"
+      }
+    }
+  }
+}

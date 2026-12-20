@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/codictate-core",
+    "crates/codictate-audio",
+    "crates/codictate-asr",
+    "crates/codictate-formatter",
+    "crates/codictate-macos",
+    "crates/codictate-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+dirs = "6.0"
+regex = "1.11"
+unicode-normalization = "0.1"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+cpal = "0.15"
+hound = "3.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4.5", features = ["derive"] }
+tiny_http = "0.12"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
+core-foundation = "0.10"
+core-graphics = "0.24"
+libc = "0.2"

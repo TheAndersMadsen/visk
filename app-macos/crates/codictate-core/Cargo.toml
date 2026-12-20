@@ -1,0 +1,17 @@
+[package]
+name = "codictate-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rusqlite.workspace = true

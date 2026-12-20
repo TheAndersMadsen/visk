@@ -1,0 +1,46 @@
+# build output
+app-macos/target/
+app-macos/dist/
+app-macos/native-libs/
+app-ios/ViskIOS.xcodeproj/
+server/target/
+server/whisper.cpp/
+server/models/
+server/server_token
+server/dictionary.json
+app-ios/build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# models, audio and data (kept out of git)
+*.gguf
+*.safetensors
+*.pt
+*.ckpt
+*.onnx
+ggml-*.bin
+!app-macos/assets/ggml-silero-v6.2.0.bin
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.opus
+*.parquet
+*.arrow
+training/data/
+training/models/
+training/logs/
+
+# environments and secrets
+.venv/
+lbvenv/
+__pycache__/
+*.pyc
+.env
+*.token
+.hf_token
+
+# misc
+.DS_Store
+qa_screenshots/

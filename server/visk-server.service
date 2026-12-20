@@ -1,0 +1,15 @@
+[Unit]
+Description=Visk dictation server
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/visk/server
+ExecStart=%h/visk/server/target/release/visk-server
+Restart=on-failure
+RestartSec=2
+Environment=VISK_THREADS=8
+Environment=RUST_LOG=visk_server=info
+
+[Install]
+WantedBy=default.target
