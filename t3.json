@@ -1,0 +1,22 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Check Server",
+      "command": "cargo check --manifest-path server/Cargo.toml",
+      "icon": "build"
+    },
+    {
+      "name": "Test Server",
+      "command": "cargo test --manifest-path server/Cargo.toml",
+      "icon": "test"
+    },
+    {
+      "name": "Clean Cargo Target",
+      "command": "cargo clean --manifest-path server/Cargo.toml",
+      "icon": "configure",
+      "runOnSettle": true
+    }
+  ]
+}
