@@ -24,10 +24,10 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 /// Engine A: Zero-App-Switch In-Keyboard Mic Capture via hidden 1x1 WKWebView
 /// - Primary: AudioWorkletNode loaded via `data:application/javascript;base64,...`
 /// - Fallback: `ScriptProcessorNode(2048, 1, 1)` with silent `GainNode(0)`
-/// - Full Float32 DSP chain BEFORE Int16 quantization in BOTH paths:
-///   90 Hz 4th-order Butterworth HPF -> 7.2 kHz Butterworth anti-aliasing LPF -> 16 kHz resampler
-///   -> 5 ms lookahead `tanh` transient soft-limiter (-6 dBFS) -> click-immune noise-gated RMS AGC
-///   (+12 dB normal, +30 dB Whisper Mode, noise-floor freeze) -> rounded + TPDF-dithered Int16 LE!
+/// - Same Float32 DSP chain as `ViskWhisperPreconditioner` BEFORE Int16 quantization in BOTH paths:
+///   normal mode: DC blocker -> sinc resampler to 16 kHz, no gain;
+///   Whisper Mode: 90 Hz HPF -> sinc resampler -> lookahead `tanh` limiter -> noise-gated AGC (+30 dB)
+///   -> rounded + TPDF-dithered Int16 LE
 /// - Swift Watchdog: 1.5 s first-PCM-frame watchdog guarantees fast fallback to Engine B (Flow Session).
 @MainActor
 public final class WKAudioBridge: NSObject {
@@ -227,11 +227,12 @@ public final class WKAudioBridge: NSObject {
         }
     }
 
-    // Inline WebAudio capture HTML with matching Float32 Whisper Preconditioner in BOTH AudioWorklet and ScriptProcessorNode:
-    // 1. 90 Hz 4th-order Butterworth HPF + 7.2 kHz Butterworth anti-aliasing LPF before 48->16 kHz decimation
-    // 2. 5 ms lookahead soft-knee tanh transient limiter (-6 dBFS) + noise-gated adaptive RMS AGC (+30 dB Whisper / +12 dB normal)
-    // 3. Rounded + TPDF-dithered Float32 -> Int16 quantization (fixes raw `| 0` truncation dead-zone)
-    // 4. Calibrated linear post-AGC RMS fed back for vivid 120Hz waveform visualization
+    // Inline WebAudio capture HTML with the same Float32 preconditioner as Swift (`ViskWhisperPreconditioner`) in BOTH
+    // AudioWorklet and ScriptProcessorNode:
+    // 1. Normal mode: 20 Hz DC blocker -> Kaiser-windowed sinc resampler to 16 kHz, no gain
+    // 2. Whisper Mode: 90 Hz 4th-order HPF -> sinc resampler -> 5 ms lookahead tanh limiter -> noise-gated AGC (+30 dB)
+    // 3. Rounded + TPDF-dithered Float32 -> Int16 quantization
+    // 4. Output RMS fed back for the waveform visualization
     // 5. Silent GainNode(0) before `audioCtx.destination` -> ZERO speaker echo/feedback
     private static let bridgeHTML: String = """
     <!doctype html>
@@ -249,12 +250,6 @@ public final class WKAudioBridge: NSObject {
           const b0 = ((1 + c) * 0.5) / a0;
           return { b0, b1: -(1 + c) / a0, b2: b0, a1: (-2 * c) / a0, a2: (1 - a) / a0, z1: 0, z2: 0 };
         }
-        function makeBiquadLPF(fc, fs, q) {
-          const w = 2 * Math.PI * Math.min(fc, fs * 0.45) / fs;
-          const s = Math.sin(w), c = Math.cos(w), a = s / (2 * q), a0 = 1 + a;
-          const b0 = ((1 - c) * 0.5) / a0;
-          return { b0, b1: (1 - c) / a0, b2: b0, a1: (-2 * c) / a0, a2: (1 - a) / a0, z1: 0, z2: 0 };
-        }
         function stepBiquad(f, x) {
           const y = f.b0 * x + f.z1;
           f.z1 = f.b1 * x - f.a1 * y + f.z2;
@@ -270,26 +265,113 @@ public final class WKAudioBridge: NSObject {
           const lim = knee + hr * Math.tanh((ax - knee) / hr);
           return x >= 0 ? lim : -lim;
         }
+        function besselI0(x) {
+          let sum = 1, term = 1;
+          for (let k = 1; k < 64; k++) {
+            const h = x / (2 * k);
+            term *= h * h;
+            sum += term;
+            if (term < sum * 1e-12) break;
+          }
+          return sum;
+        }
+        // Kaiser-windowed sinc resampler (bandlimited interpolation), same design as ViskSincResampler in Swift.
+        // At 16 kHz output the passband reaches about 7.4 kHz and the stopband (about -70 dB) starts near 8.2 kHz.
+        class SincResampler {
+          constructor(inRate, outRate) {
+            this.step = inRate / outRate;
+            this.unity = Math.abs(this.step - 1) < 1e-6;
+            const fc = 0.485 * Math.min(1, outRate / inRate); // cutoff, cycles per input sample
+            this.hw = Math.ceil(20.7 / fc);                   // kernel half-width, input samples
+            this.res = 64;                                    // table points per input sample
+            const beta = 6.76, i0b = besselI0(beta), n = this.hw * this.res + 2;
+            this.table = new Float32Array(n);
+            for (let k = 0; k < n; k++) {
+              const x = k / this.res;
+              if (x >= this.hw) break;
+              const u = x / this.hw, arg = 2 * fc * x;
+              const sinc = arg === 0 ? 1 : Math.sin(Math.PI * arg) / (Math.PI * arg);
+              this.table[k] = 2 * fc * sinc * besselI0(beta * Math.sqrt(1 - u * u)) / i0b;
+            }
+            // Integer ratios (48 -> 16 kHz): one fixed polyphase kernel, no table interpolation
+            this.kernel = null;
+            if (!this.unity && Number.isInteger(this.step)) {
+              const k = new Float32Array(2 * this.hw + 1);
+              let sum = 0;
+              for (let i = -this.hw; i <= this.hw; i++) { k[i + this.hw] = this.table[Math.abs(i) * this.res]; sum += k[i + this.hw]; }
+              if (sum > 0) for (let i = 0; i < k.length; i++) k[i] /= sum;
+              this.kernel = k;
+            }
+            this.buf = new Float32Array(8192);
+            this.len = this.hw; // starts with hw samples of silent history
+            this.t = this.hw;   // input position of the next output sample
+          }
+          push(input, n, emit) {
+            if (this.unity) {
+              for (let i = 0; i < n; i++) emit(input[i]);
+              return;
+            }
+            if (this.len + n > this.buf.length) {
+              const grown = new Float32Array(2 * (this.len + n));
+              grown.set(this.buf.subarray(0, this.len));
+              this.buf = grown;
+            }
+            const buf = this.buf;
+            for (let i = 0; i < n; i++) buf[this.len++] = input[i];
+            const hw = this.hw, res = this.res, tab = this.table, last = this.len - 1, step = this.step;
+            let t = this.t;
+            const ker = this.kernel;
+            if (ker) {
+              const taps = ker.length;
+              while (t + hw <= last) {
+                const base = t - hw;
+                let acc = 0;
+                for (let i = 0; i < taps; i++) acc += ker[i] * buf[base + i];
+                emit(acc);
+                t += step;
+              }
+            }
+            while (!ker && t + hw <= last) {
+              const j1 = Math.floor(t + hw);
+              let acc = 0, wsum = 0;
+              for (let j = Math.ceil(t - hw); j <= j1; j++) {
+                const d = (j > t ? j - t : t - j) * res;
+                const k = d | 0;
+                const w = tab[k] + (tab[k + 1] - tab[k]) * (d - k);
+                acc += w * buf[j];
+                wsum += w;
+              }
+              emit(wsum > 0 ? acc / wsum : 0);
+              t += step;
+            }
+            const drop = Math.floor(t - hw);
+            if (drop > 0) {
+              buf.copyWithin(0, drop, this.len);
+              this.len -= drop;
+              t -= drop;
+            }
+            this.t = t;
+          }
+        }
+        // Normal mode keeps speech clean for Whisper: 20 Hz DC blocker and sinc resampler, no gain (any time-varying
+        // gain measurably hurt accuracy, and quiet unprocessed audio transcribes as well as loud).
+        // Whisper Mode keeps its 90 Hz HPF, 5 ms lookahead limiter and fast noise-gated AGC (up to +30 dB).
         class ViskFloat32Preconditioner {
           constructor(inRate, whisperMode, onChunk) {
             this.inRate = Math.max(8000, inRate || 48000);
-            this.outRate = 16000;
-            this.ratio = this.inRate / this.outRate;
-            this.needsLPF = this.inRate > 16160;
-            this.isUnity = Math.abs(this.inRate - 16000) < 1;
             this.whisperMode = !!whisperMode;
             this.onChunk = onChunk;
+            this.resampler = new SincResampler(this.inRate, 16000);
+            this.emit16k = (s) => this.push16kSample(s);
 
-            // 90 Hz 4th-order Butterworth HPF + 7.2 kHz anti-aliasing LPF
+            // Whisper Mode: 90 Hz 4th-order Butterworth HPF. Normal mode: one-pole DC blocker.
             this.hpf1 = makeBiquadHPF(90, this.inRate, 0.541196100146197);
             this.hpf2 = makeBiquadHPF(90, this.inRate, 1.3065629648763766);
-            this.lpf = this.needsLPF ? makeBiquadLPF(7200, this.inRate, Math.SQRT1_2) : null;
+            this.dcR = 1 - 2 * Math.PI * 20 / this.inRate;
+            this.dcX = 0;
+            this.dcY = 0;
 
-            this.phase = 0;
-            this.prevSample = 0;
-            this.hasPrev = false;
-
-            // 5 ms lookahead transient limiter (80 samples @ 16 kHz)
+            // 5 ms lookahead transient limiter (80 samples @ 16 kHz), Whisper Mode
             this.laLen = 80;
             this.laDelay = new Float32Array(this.laLen);
             this.laAbs = new Float32Array(this.laLen);
@@ -299,7 +381,7 @@ public final class WKAudioBridge: NSObject {
             this.laRel = Math.exp(-1 / (0.025 * 16000));
             this.laAtk = Math.exp(-1 / (0.0015 * 16000));
 
-            // 10 ms noise-gated adaptive RMS AGC (160 samples = 4 x 40 sub-frames)
+            // 10 ms noise-gated AGC frames (Whisper Mode)
             this.agcLen = 160;
             this.agcBuf = new Float32Array(this.agcLen);
             this.agcPos = 0;
@@ -320,50 +402,35 @@ public final class WKAudioBridge: NSObject {
             const n = ch.length;
             if (n === 0) return;
             if (this.filtered.length < n) this.filtered = new Float32Array(n);
-
-            if (this.needsLPF) {
+            const f = this.filtered;
+            if (this.whisperMode) {
               for (let i = 0; i < n; i++) {
                 let s = ch[i];
                 if (!Number.isFinite(s)) s = 0;
-                s = stepBiquad(this.hpf1, s);
-                s = stepBiquad(this.hpf2, s);
-                s = stepBiquad(this.lpf, s);
-                this.filtered[i] = s;
+                f[i] = stepBiquad(this.hpf2, stepBiquad(this.hpf1, s));
               }
             } else {
+              const r = this.dcR;
+              let x1 = this.dcX, y1 = this.dcY;
               for (let i = 0; i < n; i++) {
                 let s = ch[i];
                 if (!Number.isFinite(s)) s = 0;
-                s = stepBiquad(this.hpf1, s);
-                s = stepBiquad(this.hpf2, s);
-                this.filtered[i] = s;
+                const y = s - x1 + r * y1;
+                x1 = s;
+                y1 = y;
+                f[i] = y;
               }
+              this.dcX = x1;
+              this.dcY = y1;
             }
-
-            if (this.isUnity) {
-              for (let i = 0; i < n; i++) {
-                this.push16kSample(this.filtered[i]);
-              }
-            } else {
-              if (!this.hasPrev) {
-                this.prevSample = this.filtered[0];
-                this.hasPrev = true;
-              }
-              let pos = this.phase;
-              while (pos < n) {
-                const idx = Math.floor(pos);
-                const frac = pos - idx;
-                const s0 = idx >= 0 ? this.filtered[idx] : this.prevSample;
-                const s1 = (idx + 1 < n) ? this.filtered[idx + 1] : this.filtered[n - 1];
-                this.push16kSample(s0 + (s1 - s0) * frac);
-                pos += this.ratio;
-              }
-              this.phase = pos - n;
-              this.prevSample = this.filtered[n - 1];
-            }
+            this.resampler.push(f, n, this.emit16k);
           }
 
           push16kSample(incoming) {
+            if (!this.whisperMode) {
+              this.emitSample(incoming);
+              return;
+            }
             const delayed = this.laDelay[this.laIdx];
             this.laDelay[this.laIdx] = incoming;
             this.laAbs[this.laIdx] = incoming < 0 ? -incoming : incoming;
@@ -392,6 +459,15 @@ public final class WKAudioBridge: NSObject {
             }
           }
 
+          trackNoiseFloor(rms) {
+            if (rms < this.noiseFloor) {
+              this.noiseFloor = this.noiseFloor * 0.85 + rms * 0.15;
+            } else if (rms < this.noiseFloor * 2.2) {
+              this.noiseFloor = this.noiseFloor * 0.996 + rms * 0.004;
+            }
+            this.noiseFloor = Math.max(0.0001, Math.min(0.015, this.noiseFloor));
+          }
+
           processAGCFrame() {
             let r0 = 0, r1 = 0, r2 = 0, r3 = 0;
             for (let i = 0; i < 40; i++) { const s = this.agcBuf[i]; r0 += s * s; }
@@ -406,26 +482,17 @@ public final class WKAudioBridge: NSObject {
             if (b > d) { t = b; b = d; d = t; }
             if (b > c) { t = b; b = c; c = t; }
             const robustRMS = b;
+            this.trackNoiseFloor(robustRMS);
 
-            if (robustRMS < this.noiseFloor) {
-              this.noiseFloor = this.noiseFloor * 0.85 + robustRMS * 0.15;
-            } else if (robustRMS < this.noiseFloor * 2.2) {
-              this.noiseFloor = this.noiseFloor * 0.996 + robustRMS * 0.004;
-            }
-            this.noiseFloor = Math.max(0.0001, Math.min(0.015, this.noiseFloor));
-
-            const minSpeech = this.whisperMode ? 0.00141 : 0.00398;
-            const snrMargin = this.whisperMode ? 1.8 : 2.2;
-            const maxGain = this.whisperMode ? 31.622776 : 3.9810717;
+            const gate = Math.max(0.00141, this.noiseFloor * 1.8);
+            const maxGain = 31.622776; // +30 dB
             const minGain = 0.25118864;
             const targetRMS = 0.12589254; // -18 dBFS
-            const gate = Math.max(minSpeech, this.noiseFloor * snrMargin);
-
             const startGain = this.curGain;
             if (robustRMS >= gate) {
               this.hangover = 0;
               const desired = Math.max(minGain, Math.min(maxGain, targetRMS / Math.max(robustRMS, 1e-6)));
-              const alpha = desired > this.curGain ? (this.whisperMode ? 0.22 : 0.10) : 0.28;
+              const alpha = desired > this.curGain ? 0.22 : 0.28;
               this.curGain += (desired - this.curGain) * alpha;
             } else {
               this.hangover++;
@@ -435,25 +502,25 @@ public final class WKAudioBridge: NSObject {
             }
             this.curGain = Math.max(minGain, Math.min(maxGain, this.curGain));
             const step = (this.curGain - startGain) / this.agcLen;
-
             for (let i = 0; i < this.agcLen; i++) {
-              const g = startGain + step * i;
-              const y = softKneeTanhLimit(this.agcBuf[i] * g);
-              this.postSumSq += y * y;
-              this.postCount++;
-              const clamped = Math.max(-1, Math.min(1, y));
-              // Rounded + TPDF-dithered Float32 -> Int16 (eliminates 2-LSB truncation dead-zone!)
-              const dither = Math.random() - Math.random();
-              const q = Math.max(-32768, Math.min(32767, Math.round(clamped * 32767 + dither)));
-              this.outBuf[this.outPos++] = q;
-              if (this.outPos >= this.chunkSamples) {
-                const postRMS = this.postCount > 0 ? Math.sqrt(this.postSumSq / this.postCount) : 0;
-                const copy = new Int16Array(this.outBuf);
-                this.onChunk(copy.buffer, postRMS);
-                this.outPos = 0;
-                this.postSumSq = 0;
-                this.postCount = 0;
-              }
+              this.emitSample(softKneeTanhLimit(this.agcBuf[i] * (startGain + step * i)));
+            }
+          }
+
+          emitSample(y) {
+            this.postSumSq += y * y;
+            this.postCount++;
+            const clamped = y > 1 ? 1 : (y < -1 ? -1 : y);
+            // Rounded + TPDF-dithered Float32 -> Int16
+            const dither = Math.random() - Math.random();
+            this.outBuf[this.outPos++] = Math.max(-32768, Math.min(32767, Math.round(clamped * 32767 + dither)));
+            if (this.outPos >= this.chunkSamples) {
+              const postRMS = this.postCount > 0 ? Math.sqrt(this.postSumSq / this.postCount) : 0;
+              const copy = new Int16Array(this.outBuf);
+              this.onChunk(copy.buffer, postRMS);
+              this.outPos = 0;
+              this.postSumSq = 0;
+              this.postCount = 0;
             }
           }
         }

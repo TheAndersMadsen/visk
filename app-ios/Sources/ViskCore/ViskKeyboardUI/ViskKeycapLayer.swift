@@ -24,6 +24,13 @@ public final class ViskKeycapLayer: CALayer {
         }
     }
     public var isActionMediumWeight: Bool = false
+    /// Return key with `enablesReturnKeyAutomatically` in an empty field: gray and dimmed, like stock.
+    public var isDisabledLook: Bool = false {
+        didSet {
+            guard oldValue != isDisabledLook else { return }
+            updateAppearance()
+        }
+    }
     public var isDictatingHighlight: Bool = false {
         didSet {
             guard oldValue != isDictatingHighlight else { return }
@@ -141,18 +148,6 @@ public final class ViskKeycapLayer: CALayer {
         layoutSublayers()
     }
 
-    /// Hit-test region for the subtle bottom-right DA/EN language badge on the spacebar.
-    public func spaceBadgeHitRectInSuperlayer() -> CGRect {
-        guard spec.kind == .space else { return .zero }
-        let badgeHitW: CGFloat = 40.0
-        return CGRect(
-            x: frame.maxX - badgeHitW,
-            y: frame.minY,
-            width: badgeHitW,
-            height: frame.height
-        )
-    }
-
     public override func layoutSublayers() {
         super.layoutSublayers()
         CATransaction.begin()
@@ -217,7 +212,10 @@ public final class ViskKeycapLayer: CALayer {
         let fillColor: UIColor
         let glyphColor: UIColor
 
-        if spec.kind == .primaryAction && isActionTinted {
+        if spec.kind == .primaryAction && isDisabledLook {
+            fillColor = theme.keyFill
+            glyphColor = theme.primaryGlyphColor.withAlphaComponent(0.3)
+        } else if spec.kind == .primaryAction && isActionTinted {
             fillColor = isPressed ? theme.actionTintedFillPressed : theme.actionTintedFill
             glyphColor = theme.actionTintedGlyph
         } else if spec.kind == .dictationMic && isDictatingHighlight {
@@ -291,6 +289,9 @@ public final class ViskKeycapLayer: CALayer {
             if ch == "kr" {
                 return UIFont.systemFont(ofSize: max(20.0, letterFontUpper + 0.5), weight: .regular)
             }
+            if ch.count > 2 {
+                return UIFont.systemFont(ofSize: 17.0, weight: .regular)
+            }
             if isNumberOrSymbolPage {
                 if ch == "." || ch == "," {
                     return UIFont.systemFont(ofSize: 27.0, weight: .regular)
@@ -314,6 +315,7 @@ public final class ViskKeycapLayer: CALayer {
         case .character(let ch):
             if isEmojiPage { return 0.0 }
             if ch == "kr" { return -1.0 }
+            if ch.count > 2 { return 0.0 }
             if isNumberOrSymbolPage { return -0.5 }
             if isUppercaseLetter { return -0.5 }
             return -1.5

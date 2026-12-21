@@ -33,7 +33,7 @@ waits for.
 |---|---|---|
 | 1 | 60 h: Danish and English read and conversational speech, podcasts labelled by Whisper large-v3, Hviske and Edda, synthetic Danglish | Visk Danglish Turbo and Large v1 |
 | 2 | 17 h of the podcast clips where the teachers disagreed most | Visk Danglish Turbo v2. Whisper mode was then added to Turbo and Large |
-| 3 | About 700 h: 41% human-transcribed Danish, 49% podcasts labelled by our own ensemble, 9% English | In training |
+| 3 | About 700 h: 41% human-transcribed Danish, 49% podcasts labelled by our own ensemble, 9% English | Not shipped: better on conversational Danish, worse on Danglish terms and read Danish ([numbers](../docs/RESULTS.md#round-3)) |
 
 ## The benchmark
 
@@ -41,8 +41,8 @@ waits for.
 2. Eight systems transcribe each clip. A pooled confusion network gives the reference wherever they agree.
 3. Where they disagree on a name or term, an adjudicator picks the spelling blind, without seeing which
    system wrote what.
-4. The clips are split by episode into a dev half, used for decisions, and a test half, scored once per
-   round.
+4. The clips are split by episode into a dev half, used for decisions, and a test half, scored once for a
+   model that wins on the dev half.
 
 Scores and details: [`docs/RESULTS.md`](../docs/RESULTS.md).
 

@@ -1,5 +1,5 @@
 // ABI-safe C11 shim compiled against whisper.cpp's include/whisper.h.
-// CPU only: use_gpu is always forced false.
+// use_gpu selects the GPU backend whisper.cpp was built with (Vulkan, Metal); the VAD always runs on the CPU.
 
 #include "whisper.h"
 
@@ -79,12 +79,11 @@ struct whisper_context *codictate_whisper_init_from_file(
     bool use_gpu,
     bool flash_attn
 ) {
-    (void)use_gpu; // CPU only
     if (model_path == NULL || model_path[0] == '\0') {
         return NULL;
     }
     struct whisper_context_params cparams = whisper_context_default_params();
-    cparams.use_gpu = false;
+    cparams.use_gpu = use_gpu;
     cparams.flash_attn = flash_attn;
     return whisper_init_from_file_with_params_no_state(model_path, cparams);
 }

@@ -14,6 +14,7 @@ enum QALaunchMode: String {
     case duoUnfoldedPort = "duo-unfolded-port"
     case duoFoldedLand = "duo-folded-land"
     case duoAppDualpane = "duo-app-dualpane"
+    case tryKeyboard = "try"
 
     static func fromProcessArguments() -> QALaunchMode? {
         let args = ProcessInfo.processInfo.arguments
@@ -67,6 +68,10 @@ struct ContentView: View {
                             cleanQAFrame: false
                         )
                     }
+
+                    Tab("Try", systemImage: "character.cursor.ibeam", value: 2) {
+                        KeyboardPlaygroundView()
+                    }
                 }
                 .tabViewStyle(.sidebarAdaptable)
                 .tint(Color(red: 1.0, green: 0.69, blue: 0.18))
@@ -104,6 +109,9 @@ struct ContentView: View {
                         cleanQAFrame: false
                     )
                 }
+                Tab("Try", systemImage: "character.cursor.ibeam", value: 2) {
+                    KeyboardPlaygroundView()
+                }
             }
             .tabViewStyle(.sidebarAdaptable)
             .tint(Color(red: 1.0, green: 0.69, blue: 0.18))
@@ -121,6 +129,9 @@ struct ContentView: View {
                 pureStockCanvas: true,
                 cleanQAFrame: true
             )
+
+        case .tryKeyboard:
+            KeyboardPlaygroundView(autoFocusMessage: true)
 
         case .darkDictating:
             KeyboardStudioView(
@@ -199,6 +210,8 @@ struct ContentView: View {
             isDictatingDemo = true
         case .companion, .duoAppDualpane:
             selectedTab = 0
+        case .tryKeyboard:
+            break
         }
     }
 }

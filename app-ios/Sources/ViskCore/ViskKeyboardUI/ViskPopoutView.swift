@@ -69,6 +69,10 @@ public final class ViskPopoutView: UIView {
     }
 
     public func showPopout(for glyph: String, keyFrame: CGRect) {
+        // No implicit layer animations: the callout must jump to the new key on the same frame.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         hideAccents()
 
         let extraWidth: CGFloat = 12.0
@@ -94,6 +98,9 @@ public final class ViskPopoutView: UIView {
 
     public func showAccents(_ options: [String], anchorKeyFrame: CGRect) {
         guard !options.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         calloutShapeLayer.isHidden = true
         calloutGlyphLabel.isHidden = true
 
@@ -162,6 +169,9 @@ public final class ViskPopoutView: UIView {
     }
 
     public func hideAll() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         calloutShapeLayer.isHidden = true
         calloutGlyphLabel.isHidden = true
         hideAccents()
@@ -175,6 +185,9 @@ public final class ViskPopoutView: UIView {
     }
 
     private func refreshAccentHighlights() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         for (idx, label) in accentButtons.enumerated() {
             if idx == selectedAccentIndex {
                 label.backgroundColor = UIColor.systemBlue

@@ -121,6 +121,8 @@ public struct ViskSettings: Codable, Equatable, Sendable {
     public var keyClicksEnabled: Bool
     public var autoCapsEnabled: Bool
     public var doubleSpacePeriodEnabled: Bool
+    public var autocorrectEnabled: Bool
+    public var predictionsEnabled: Bool
     public var flowIdleTimeoutMinutes: Int
     public var lastLatencyMs: Int?
     public var lastServerModel: String?
@@ -137,6 +139,8 @@ public struct ViskSettings: Codable, Equatable, Sendable {
         keyClicksEnabled: Bool = true,
         autoCapsEnabled: Bool = true,
         doubleSpacePeriodEnabled: Bool = true,
+        autocorrectEnabled: Bool = true,
+        predictionsEnabled: Bool = true,
         flowIdleTimeoutMinutes: Int = 10,
         lastLatencyMs: Int? = nil,
         lastServerModel: String? = nil
@@ -152,6 +156,8 @@ public struct ViskSettings: Codable, Equatable, Sendable {
         self.keyClicksEnabled = keyClicksEnabled
         self.autoCapsEnabled = autoCapsEnabled
         self.doubleSpacePeriodEnabled = doubleSpacePeriodEnabled
+        self.autocorrectEnabled = autocorrectEnabled
+        self.predictionsEnabled = predictionsEnabled
         self.flowIdleTimeoutMinutes = flowIdleTimeoutMinutes
         self.lastLatencyMs = lastLatencyMs
         self.lastServerModel = lastServerModel
@@ -160,6 +166,7 @@ public struct ViskSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case serverPreset, serverURL, bearerToken, language, engineMode, whisperMode, preferBuiltInMicInWhisperMode
         case hapticsEnabled, keyClicksEnabled, autoCapsEnabled, doubleSpacePeriodEnabled
+        case autocorrectEnabled, predictionsEnabled
         case flowIdleTimeoutMinutes, lastLatencyMs, lastServerModel
     }
 
@@ -177,6 +184,8 @@ public struct ViskSettings: Codable, Equatable, Sendable {
         self.keyClicksEnabled = try c.decodeIfPresent(Bool.self, forKey: .keyClicksEnabled) ?? true
         self.autoCapsEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCapsEnabled) ?? true
         self.doubleSpacePeriodEnabled = try c.decodeIfPresent(Bool.self, forKey: .doubleSpacePeriodEnabled) ?? true
+        self.autocorrectEnabled = try c.decodeIfPresent(Bool.self, forKey: .autocorrectEnabled) ?? true
+        self.predictionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .predictionsEnabled) ?? true
         self.flowIdleTimeoutMinutes = try c.decodeIfPresent(Int.self, forKey: .flowIdleTimeoutMinutes) ?? 10
         self.lastLatencyMs = try c.decodeIfPresent(Int.self, forKey: .lastLatencyMs)
         self.lastServerModel = try c.decodeIfPresent(String.self, forKey: .lastServerModel)

@@ -58,9 +58,10 @@ public final class ViskWaveformView: UIView {
         renderFrame()
     }
 
-    /// Maps linear post-AGC RMS (0...1) onto a perceptual dB scale (0...1).
-    /// - Normal Mode: -44 dB (quiet room) -> 0.0, -8 dB -> 1.0
-    /// - Whisper Mode: -58 dB (ultra-quiet whisper floor) -> 0.0, -10 dB -> 1.0
+    /// Maps the linear RMS of the audio sent to the server (0...1) onto a perceptual dB scale (0...1).
+    /// - Normal Mode: -62 dB (quiet room) -> 0.0, -18 dB -> 1.0. Normal-mode audio has no gain applied, so quiet
+    ///   speech has to register too.
+    /// - Whisper Mode (AGC-boosted): -58 dB (ultra-quiet whisper floor) -> 0.0, -10 dB -> 1.0
     public static func perceptualLevel(fromLinearRMS rms: Float, whisperMode: Bool = false) -> Double {
         let clamped = max(1e-4, Double(rms.isFinite ? rms : 0))
         let db = 20.0 * log10(clamped)
@@ -68,7 +69,7 @@ public final class ViskWaveformView: UIView {
             let normalized = max(0.0, min(1.0, (db + 58.0) / 48.0))
             return pow(normalized, 0.68)
         }
-        let normalized = max(0.0, min(1.0, (db + 44.0) / 36.0))
+        let normalized = max(0.0, min(1.0, (db + 62.0) / 44.0))
         return pow(normalized, 0.72)
     }
 

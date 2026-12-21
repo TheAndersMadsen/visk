@@ -318,9 +318,9 @@ impl IncrementalAsrSession {
         )?;
 
         let (preview_text, asr_ms) = if let Some(preview) = preview_opt {
-            if uncommitted_secs >= 1.5 {
-                self.lock_language_if_valid(&preview.detected_lang);
-            }
+            // Previews never lock the language: a guess from the first second or two of a
+            // Danglish sentence that opens with an English word would force the whole final
+            // decode into English. Committed clauses and the final pass detect it on more audio.
             let combined = stitch_clauses(&self.committed_segments, &preview.text);
             ((!combined.is_empty()).then_some(combined), preview.asr_ms)
         } else {

@@ -1,6 +1,7 @@
-//! Persistent, warm CPU-only Whisper engine.
-//! Keeps the model weights and `main_state`/`stream_state` resident in RAM permanently with
-//! zero subprocess overhead and safe dynamic `audio_ctx` sizing.
+//! Persistent, warm Whisper engine (CPU, or the GPU backend whisper.cpp was built with).
+//! Keeps the model weights and `main_state`/`stream_state` loaded. Live previews use a reduced
+//! `audio_ctx` for speed; final transcripts use the full 30 s context by default, because the
+//! fine-tuned models were trained on full windows and lose accuracy on cropped ones.
 
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -124,6 +125,9 @@ pub fn default_dictation_prompt(lang: &str) -> &'static str {
 pub struct WhisperEngineConfig {
     pub model_path: PathBuf,
     pub vad_model_path: Option<PathBuf>,
+    pub use_gpu: bool,
+    /// Decode final transcripts with the full encoder context (`audio_ctx = 0`).
+    pub full_final_audio_ctx: bool,
     pub flash_attn: bool,
     pub n_threads: i32,
     pub quiet_logs: bool,
@@ -142,6 +146,8 @@ struct WarmEngineInner {
     loaded: Option<LoadedWhisperModel>,
     cached_vad: Option<(PathBuf, WhisperVadGuard)>,
     default_vad_path: Option<PathBuf>,
+    use_gpu: bool,
+    full_final_audio_ctx: bool,
     flash_attn: bool,
     n_threads: i32,
     cold_load_ms: u64,
@@ -156,7 +162,7 @@ impl WhisperEngine {
         set_quiet_logs(config.quiet_logs);
 
         let t0 = Instant::now();
-        let loaded = load_model_handles(&config.model_path, config.flash_attn)?;
+        let (loaded, use_gpu) = load_model_handles(&config.model_path, config.use_gpu, config.flash_attn)?;
         let cold_load_ms = t0.elapsed().as_millis() as u64;
 
         let default_vad_path = config.vad_model_path.filter(|p| p.exists());
@@ -176,11 +182,13 @@ impl WhisperEngine {
             model_file = %loaded.model_file,
             cold_load_ms,
             n_threads = config.n_threads,
+            use_gpu,
+            full_final_audio_ctx = config.full_final_audio_ctx,
             flash_attn = config.flash_attn,
             has_vad = cached_vad.is_some(),
             whisper_version = %whisper_library_version(),
             system_info = %whisper_system_info(),
-            "Initialized persistent warm CPU WhisperEngine"
+            "Initialized persistent warm WhisperEngine"
         );
 
         let engine = Self {
@@ -188,6 +196,8 @@ impl WhisperEngine {
                 loaded: Some(loaded),
                 cached_vad,
                 default_vad_path,
+                use_gpu,
+                full_final_audio_ctx: config.full_final_audio_ctx,
                 flash_attn: config.flash_attn,
                 n_threads: config.n_threads.max(1),
                 cold_load_ms,
@@ -205,6 +215,14 @@ impl WhisperEngine {
 
     pub fn n_threads(&self) -> i32 {
         self.inner.lock().n_threads
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        self.inner.lock().use_gpu
+    }
+
+    pub fn full_final_audio_ctx(&self) -> bool {
+        self.inner.lock().full_final_audio_ctx
     }
 
     pub fn has_vad(&self) -> bool {
@@ -240,12 +258,13 @@ impl WhisperEngine {
         let mut guard = self.inner.lock();
         guard.loaded = None;
         let t0 = Instant::now();
-        let loaded = load_model_handles(model_path, guard.flash_attn)?;
+        let (loaded, use_gpu) = load_model_handles(model_path, guard.use_gpu, guard.flash_attn)?;
+        guard.use_gpu = use_gpu;
         let load_ms = t0.elapsed().as_millis() as u64;
         let id = loaded.model_id.clone();
         guard.loaded = Some(loaded);
         guard.cold_load_ms = load_ms;
-        tracing::info!(model_id = %id, load_ms, "Hot-swapped CPU WhisperEngine model");
+        tracing::info!(model_id = %id, load_ms, use_gpu, "Hot-swapped WhisperEngine model");
         Ok((id, load_ms))
     }
 
@@ -363,7 +382,8 @@ impl WhisperEngine {
             });
 
         let audio_secs = req.pcm_16k.len() as f64 / SAMPLE_RATE as f64;
-        let dyn_audio_ctx = optimal_audio_ctx(audio_secs);
+        let full_ctx = guard.full_final_audio_ctx;
+        let final_audio_ctx = if full_ctx { 0 } else { optimal_audio_ctx(audio_secs) };
         let t_asr = Instant::now();
 
         let (segments, state_lang) = if audio_secs >= LONG_AUDIO_THRESHOLD_SECS {
@@ -389,6 +409,7 @@ impl WhisperEngine {
                 vad_path.as_deref(),
                 n_threads,
                 0,
+                full_ctx,
             )?
         };
 
@@ -413,7 +434,7 @@ impl WhisperEngine {
             segments,
             detected_lang,
             asr_ms,
-            audio_ctx: dyn_audio_ctx,
+            audio_ctx: final_audio_ctx,
             model_id,
         })
     }
@@ -578,7 +599,25 @@ fn transcribe_preview_locked(
     })
 }
 
-fn load_model_handles(model_path: &Path, flash_attn: bool) -> Result<LoadedWhisperModel> {
+/// Loads the model, on the GPU if asked. Falls back to the CPU when the GPU context fails, and
+/// returns whether the GPU is in use.
+fn load_model_handles(
+    model_path: &Path,
+    use_gpu: bool,
+    flash_attn: bool,
+) -> Result<(LoadedWhisperModel, bool)> {
+    if use_gpu {
+        match load_model_handles_on(model_path, true, flash_attn) {
+            Ok(loaded) => return Ok((loaded, true)),
+            Err(err) => {
+                tracing::warn!(error = %err, "GPU model load failed; falling back to the CPU");
+            }
+        }
+    }
+    Ok((load_model_handles_on(model_path, false, flash_attn)?, false))
+}
+
+fn load_model_handles_on(model_path: &Path, use_gpu: bool, flash_attn: bool) -> Result<LoadedWhisperModel> {
     let canonical = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
     let model_file = canonical
         .file_name()
@@ -587,7 +626,7 @@ fn load_model_handles(model_path: &Path, flash_attn: bool) -> Result<LoadedWhisp
         .to_string();
     let model_id = derive_model_id(&canonical);
 
-    let ctx = WhisperContextGuard::from_file(&canonical, flash_attn)?;
+    let ctx = WhisperContextGuard::from_file(&canonical, use_gpu, flash_attn)?;
     let main_state = WhisperStateGuard::new(&ctx)?;
     let stream_state = WhisperStateGuard::new(&ctx)?;
 
@@ -612,6 +651,7 @@ fn transcribe_single_chunk_locked(
     vad_model_path: Option<&Path>,
     n_threads: i32,
     chunk_offset_ms: i64,
+    full_audio_ctx: bool,
 ) -> Result<(Vec<TranscriptSegment>, Option<String>)> {
     let beam_size = req.beam_size.max(1);
     let use_timestamps = req.use_timestamps;
@@ -626,7 +666,7 @@ fn transcribe_single_chunk_locked(
 
     let n_samples = i32::try_from(pcm_16k.len()).context("PCM chunk exceeds i32::MAX samples")?;
     let audio_secs = pcm_16k.len() as f64 / SAMPLE_RATE as f64;
-    let dyn_audio_ctx = optimal_audio_ctx(audio_secs);
+    let audio_ctx = if full_audio_ctx { 0 } else { optimal_audio_ctx(audio_secs) };
 
     let vad_threshold = if req.vad_threshold > 0.0 {
         req.vad_threshold
@@ -661,7 +701,7 @@ fn transcribe_single_chunk_locked(
         beam_size,
         n_threads,
         max_tokens: 0,
-        audio_ctx: dyn_audio_ctx,
+        audio_ctx,
         offset_ms: 0,
         duration_ms: 0,
         no_timestamps: !use_timestamps,
@@ -734,6 +774,7 @@ fn transcribe_long_audio_locked(
     req: &TranscriptionRequest,
 ) -> Result<(Vec<TranscriptSegment>, Option<String>)> {
     let n_threads = guard.n_threads;
+    let full_ctx = guard.full_final_audio_ctx;
 
     let (vad_thold, vad_min_speech, vad_min_silence, vad_pad) = if req.whisper_mode {
         (
@@ -806,6 +847,7 @@ fn transcribe_long_audio_locked(
             None,
             n_threads,
             offset_ms,
+            full_ctx,
         )?;
         if detected_lang.is_none() {
             detected_lang = found_lang;

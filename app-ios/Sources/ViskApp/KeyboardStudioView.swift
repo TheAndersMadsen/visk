@@ -12,7 +12,7 @@ struct EmbeddedViskKeyboardRepresentable: UIViewRepresentable {
     var demoPartialText: String
     var demoElapsedSeconds: Int
     var returnKeyType: UIReturnKeyType
-    var predictions: [String]
+    var predictions: [ViskSuggestion]
     var settings: ViskSettings
     var onToggleDictation: () -> Void
     var onTextChanged: () -> Void
@@ -67,7 +67,6 @@ struct EmbeddedViskKeyboardRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, ViskKeyboardViewDelegate {
         var parent: EmbeddedViskKeyboardRepresentable
-        private let predictor = ViskTextPredictor()
         private var lastSpaceTap: CFAbsoluteTime = 0
 
         init(parent: EmbeddedViskKeyboardRepresentable) {
@@ -99,7 +98,7 @@ struct EmbeddedViskKeyboardRepresentable: UIViewRepresentable {
         func keyboardViewDidPressSpace() {
             let now = CFAbsoluteTimeGetCurrent()
             if parent.settings.doubleSpacePeriodEnabled,
-               (now - lastSpaceTap) < 0.42,
+               (now - lastSpaceTap) < 3.0,
                parent.text.hasSuffix(" "),
                parent.text.count >= 2 {
                 let prev = parent.text[parent.text.index(parent.text.endIndex, offsetBy: -2)]
@@ -123,11 +122,6 @@ struct EmbeddedViskKeyboardRepresentable: UIViewRepresentable {
 
         func keyboardViewDidPressGlobe() {
             parent.language = parent.language.toggled
-            parent.onTextChanged()
-        }
-
-        func keyboardViewDidSwitchLanguage(_ language: KeyboardLanguage) {
-            parent.language = language
             parent.onTextChanged()
         }
 
@@ -155,8 +149,9 @@ struct EmbeddedViskKeyboardRepresentable: UIViewRepresentable {
         func keyboardViewDidRequestToggleRaw() {}
         func keyboardViewDidRequestUndoDictation() {}
 
-        func keyboardViewDidTapSuggestion(_ word: String) {
-            let partialLen = predictor.currentPartialWordLength(in: parent.text)
+        func keyboardViewDidTapSuggestion(_ suggestion: ViskSuggestion) {
+            let word = suggestion.text
+            let partialLen = ViskTypingAssistant.trailingWord(in: parent.text).count
             if partialLen > 0 {
                 parent.text.removeLast(min(partialLen, parent.text.count))
                 parent.text.append(word + " ")
@@ -186,9 +181,9 @@ struct KeyboardStudioView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var composerText: String = ""
-    @State private var predictions: [String] = ["Det", "Jeg", "Men"]
+    @State private var predictions: [ViskSuggestion] = ["Det", "Jeg", "Men"]
     @State private var demoPartialText: String = "Vi skal deploye til staging før mødet"
-    @State private var predictor = ViskTextPredictor()
+    @State private var assistant = ViskTypingAssistant()
 
     var body: some View {
         GeometryReader { geo in
@@ -284,11 +279,14 @@ struct KeyboardStudioView: View {
     }
 
     private func refreshPredictions() {
-        predictions = predictor.predictions(
-            forContextBefore: composerText,
-            language: studioLanguage,
-            shiftState: .lower
-        )
+        predictions = assistant.state(
+            contextBefore: composerText,
+            contextAfter: nil,
+            layout: studioLanguage,
+            shiftState: .lower,
+            allowsAutocorrect: settings.autocorrectEnabled,
+            allowsPredictions: settings.predictionsEnabled
+        ).suggestions
     }
 
     @ViewBuilder

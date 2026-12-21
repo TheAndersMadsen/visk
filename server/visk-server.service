@@ -9,6 +9,9 @@ ExecStart=%h/visk/server/target/release/visk-server
 Restart=on-failure
 RestartSec=2
 Environment=VISK_THREADS=8
+Environment=VISK_GPU=true
+Environment=VISK_BEAM_SIZE=5
+Environment=VISK_FINAL_AUDIO_CTX=full
 Environment=RUST_LOG=visk_server=info
 
 [Install]

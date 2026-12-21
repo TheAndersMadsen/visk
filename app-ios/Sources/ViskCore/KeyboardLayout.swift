@@ -54,7 +54,8 @@ public enum KeyRowLayoutKind: Equatable, Sendable {
     case uniformLetters(insetHalfPitch: Bool)
     case row3Letters(isDanish11: Bool)
     case row3Symbols
-    case row4Stock(hasEmojiKey: Bool, style: ViskKeyboardMetrics.Row4Style)
+    /// Bottom row. `centerKeyCount` = keys between the 123/emoji block and Return (space and/or extras like `@` `.` `/`).
+    case row4Stock(hasEmojiKey: Bool, hasGlobe: Bool, hasMic: Bool, hasSpace: Bool, centerKeyCount: Int, style: ViskKeyboardMetrics.Row4Style)
 }
 
 public struct KeyRowSpec: Equatable, Sendable {
@@ -299,30 +300,42 @@ public struct ReturnKeyAppearance: Equatable, Sendable {
 }
 
 public enum KeyboardLayoutEngine {
+    /// Long-press alternates. The first entry is the key itself. Letter sets follow the stock Danish/English
+    /// keyboards; symbol and currency sets come from KeyboardKit 9.9.2 (MIT, Daniel Saidi).
     public static let accentMap: [String: [String]] = [
-        "a": ["a", "å", "æ", "ä", "á", "à", "â", "ã"],
-        "e": ["e", "é", "è", "ê", "ë", "ę"],
-        "o": ["o", "ø", "ö", "ó", "ò", "ô", "õ"],
-        "u": ["u", "ü", "ú", "ù", "û"],
-        "i": ["i", "í", "ì", "î", "ï"],
-        "n": ["n", "ñ", "ń"],
+        "a": ["a", "å", "æ", "ä", "á", "à", "â", "ã", "ā"],
+        "e": ["e", "é", "è", "ê", "ë", "ē", "ė", "ę"],
+        "o": ["o", "ø", "ö", "ó", "ò", "ô", "õ", "œ", "ō"],
+        "u": ["u", "ü", "ú", "ù", "û", "ū"],
+        "i": ["i", "í", "ì", "î", "ï", "ī", "į"],
+        "n": ["n", "ñ", "ń", "ň"],
         "s": ["s", "ß", "ś", "š"],
         "c": ["c", "ç", "ć", "č"],
-        "y": ["y", "ÿ", "ý"],
-        "d": ["d", "ð"],
-        "å": ["å", "a", "æ", "ä", "á", "à"],
-        "æ": ["æ", "ä", "a", "å"],
-        "ø": ["ø", "ö", "o", "ó", "ò"],
-        "kr": ["kr", "€", "£", "¥", "¢", "$"],
-        "$": ["$", "€", "£", "¥", "¢", "kr"],
+        "y": ["y", "ý", "ÿ"],
+        "d": ["d", "ð", "ď"],
+        "l": ["l", "ł", "ľ"],
+        "z": ["z", "ž", "ź", "ż"],
+        "g": ["g", "ğ"],
+        "r": ["r", "ř"],
+        "t": ["t", "þ", "ť"],
+        "å": ["å", "à", "á", "â", "ä", "ã", "ā"],
+        "æ": ["æ", "ä"],
+        "ø": ["ø", "ö", "ó", "ò", "ô", "õ", "œ"],
+        "0": ["0", "°"],
+        "kr": ["kr", "€", "$", "£", "¥", "¢", "₩"],
+        "$": ["$", "€", "£", "¥", "¢", "₩", "kr"],
+        "€": ["€", "$", "£", "¥", "¢", "kr"],
         "-": ["-", "–", "—", "•"],
         "/": ["/", "\\"],
+        "&": ["&", "§"],
         "\"": ["\"", "„", "“", "”", "«", "»"],
-        "'": ["'", "‘", "’", "`"],
+        "'": ["'", "’", "‘", "`"],
         "?": ["?", "¿"],
         "!": ["!", "¡"],
         ".": [".", "…"],
-        "%": ["%", "‰"]
+        "%": ["%", "‰"],
+        "=": ["=", "≠", "≈"],
+        ".com": [".com", ".dk", ".net", ".org", ".eu", ".io"]
     ]
 
     public static func accents(for base: String, uppercase: Bool) -> [String] {
@@ -330,7 +343,8 @@ public enum KeyboardLayoutEngine {
         guard let list = accentMap[lower] else { return [] }
         if !uppercase { return list }
         return list.map { item in
-            if item == "ß" || item == "kr" { return item }
+            // Only single letters change case (ß has no single uppercase form; ".com" and "kr" stay as they are).
+            guard item.count == 1, item != "ß", item.first?.isLetter == true else { return item }
             return item.uppercased()
         }
     }
@@ -340,29 +354,55 @@ public enum KeyboardLayoutEngine {
         page: KeyboardPage,
         shiftState: ShiftState,
         returnKeyType: UIReturnKeyType,
+        keyboardType: UIKeyboardType = .default,
+        showsGlobe: Bool = true,
+        showsMic: Bool = true,
         row4Style: ViskKeyboardMetrics.Row4Style = .insetWithFlankingGlyphs(flankWidth: 48.0)
     ) -> [KeyRowSpec] {
         let isUpper = (shiftState != .lower)
+        let bottom = BottomRowConfig(
+            returnKeyType: returnKeyType,
+            keyboardType: keyboardType,
+            showsGlobe: showsGlobe,
+            showsMic: showsMic,
+            row4Style: row4Style
+        )
         switch page {
         case .letters:
-            return letterRows(
-                language: language,
-                isUpper: isUpper,
-                shiftState: shiftState,
-                returnKeyType: returnKeyType,
-                row4Style: row4Style
-            )
+            return letterRows(language: language, isUpper: isUpper, shiftState: shiftState, bottom: bottom)
         case .numbers:
-            return numberRows(language: language, returnKeyType: returnKeyType, row4Style: row4Style)
+            return numberRows(language: language, bottom: bottom)
         case .symbols:
-            return symbolRows(returnKeyType: returnKeyType, row4Style: row4Style)
+            return symbolRows(bottom: bottom)
         case .emoji:
-            return emojiRows(returnKeyType: returnKeyType, row4Style: row4Style)
+            // The emoji panel draws its own grid; the rows underneath only keep the bottom row metrics sane.
+            return letterRows(language: language, isUpper: false, shiftState: .lower, bottom: bottom)
+        }
+    }
+
+    private struct BottomRowConfig {
+        let returnKeyType: UIReturnKeyType
+        let keyboardType: UIKeyboardType
+        let showsGlobe: Bool
+        /// False when iOS draws its own globe and mic next to the keyboard (then Visk's mic lives in the top bar).
+        let showsMic: Bool
+        let row4Style: ViskKeyboardMetrics.Row4Style
+    }
+
+    /// Extra keys next to the space bar, matching the stock layouts for each `UIKeyboardType`.
+    private static func centerExtras(for keyboardType: UIKeyboardType) -> (hasSpace: Bool, extras: [String]) {
+        switch keyboardType {
+        case .emailAddress: return (true, ["@", "."])
+        case .URL: return (false, [".", "/", ".com"])
+        case .webSearch: return (true, ["."])
+        case .twitter: return (true, ["@", "#"])
+        default: return (true, [])
         }
     }
 
     private static func makeCharKey(_ raw: String, uppercase: Bool) -> KeySpec {
-        let label = uppercase ? raw.uppercased() : raw
+        let canChangeCase = raw.count == 1 && raw.first?.isLetter == true
+        let label = (uppercase && canChangeCase) ? raw.uppercased() : raw
         return KeySpec(
             id: "char_\(raw)",
             kind: .character(label),
@@ -385,8 +425,7 @@ public enum KeyboardLayoutEngine {
         language: KeyboardLanguage,
         isUpper: Bool,
         shiftState: ShiftState,
-        returnKeyType: UIReturnKeyType,
-        row4Style: ViskKeyboardMetrics.Row4Style
+        bottom: BottomRowConfig
     ) -> [KeyRowSpec] {
         let isDA = (language == .danish)
         let row1Chars = isDA
@@ -413,20 +452,21 @@ public enum KeyboardLayoutEngine {
             keys: [shiftKey] + row3Letters + [backspaceKey]
         )
 
+        let extras = centerExtras(for: bottom.keyboardType)
         let row4 = bottomRow(
             modeTarget: .numbers,
             modeLabel: "123",
             includeEmoji: true,
-            returnKeyType: returnKeyType,
-            row4Style: row4Style
+            hasSpace: extras.hasSpace,
+            extras: extras.extras,
+            bottom: bottom
         )
         return [row1, row2, row3, row4]
     }
 
     private static func numberRows(
         language: KeyboardLanguage,
-        returnKeyType: UIReturnKeyType,
-        row4Style: ViskKeyboardMetrics.Row4Style
+        bottom: BottomRowConfig
     ) -> [KeyRowSpec] {
         let row1 = KeyRowSpec(
             layoutKind: .uniformLetters(insetHalfPitch: false),
@@ -445,15 +485,15 @@ public enum KeyboardLayoutEngine {
             modeTarget: .letters,
             modeLabel: "ABC",
             includeEmoji: false,
-            returnKeyType: returnKeyType,
-            row4Style: row4Style
+            hasSpace: true,
+            extras: [],
+            bottom: bottom
         )
         return [row1, row2, row3, row4]
     }
 
     private static func symbolRows(
-        returnKeyType: UIReturnKeyType,
-        row4Style: ViskKeyboardMetrics.Row4Style
+        bottom: BottomRowConfig
     ) -> [KeyRowSpec] {
         let row1 = KeyRowSpec(
             layoutKind: .uniformLetters(insetHalfPitch: false),
@@ -471,40 +511,9 @@ public enum KeyboardLayoutEngine {
             modeTarget: .letters,
             modeLabel: "ABC",
             includeEmoji: false,
-            returnKeyType: returnKeyType,
-            row4Style: row4Style
-        )
-        return [row1, row2, row3, row4]
-    }
-
-    private static func emojiRows(
-        returnKeyType: UIReturnKeyType,
-        row4Style: ViskKeyboardMetrics.Row4Style
-    ) -> [KeyRowSpec] {
-        let r1 = ["😂", "❤️", "👍", "🔥", "😍", "🙏", "😊", "🎉", "✨", "🤔"]
-        let r2 = ["😎", "🥳", "😅", "🙌", "💯", "🚀", "👀", "💪", "👌", "🇩🇰"]
-        let r3 = ["☕️", "🍕", "⚡", "💻", "📱", "🎧", "🎤"]
-
-        let row1 = KeyRowSpec(
-            layoutKind: .uniformLetters(insetHalfPitch: false),
-            keys: r1.map { KeySpec(id: "em_\($0)", kind: .character($0), displayLabel: $0) }
-        )
-        let row2 = KeyRowSpec(
-            layoutKind: .uniformLetters(insetHalfPitch: false),
-            keys: r2.map { KeySpec(id: "em_\($0)", kind: .character($0), displayLabel: $0) }
-        )
-        let backToLetters = KeySpec(id: "em_abc", kind: .modeSwitch(.letters, label: "ABC"), displayLabel: "ABC")
-        let backspaceKey = KeySpec(id: "backspace", kind: .backspace, sfSymbol: "delete.left")
-        let row3 = KeyRowSpec(
-            layoutKind: .row3Letters(isDanish11: false),
-            keys: [backToLetters] + r3.map { KeySpec(id: "em_\($0)", kind: .character($0), displayLabel: $0) } + [backspaceKey]
-        )
-        let row4 = bottomRow(
-            modeTarget: .letters,
-            modeLabel: "ABC",
-            includeEmoji: false,
-            returnKeyType: returnKeyType,
-            row4Style: row4Style
+            hasSpace: true,
+            extras: [],
+            bottom: bottom
         )
         return [row1, row2, row3, row4]
     }
@@ -513,89 +522,64 @@ public enum KeyboardLayoutEngine {
         modeTarget: KeyboardPage,
         modeLabel: String,
         includeEmoji: Bool,
-        returnKeyType: UIReturnKeyType,
-        row4Style: ViskKeyboardMetrics.Row4Style
+        hasSpace: Bool,
+        extras: [String],
+        bottom: BottomRowConfig
     ) -> KeyRowSpec {
-        let returnAppearance = ReturnKeyAppearance.from(returnKeyType)
-        var keys: [KeySpec] = []
+        let returnAppearance = ReturnKeyAppearance.from(bottom.returnKeyType)
+        let modeKey = KeySpec(id: "mode_\(modeLabel)", kind: .modeSwitch(modeTarget, label: modeLabel), displayLabel: modeLabel)
+        let emojiKey = KeySpec(id: "emoji", kind: .emojiSwitch, sfSymbol: "face.smiling")
+        let spaceKey = KeySpec(id: "space", kind: .space, displayLabel: "")
+        let returnKey = KeySpec(id: "return", kind: .primaryAction, sfSymbol: returnAppearance.symbolName)
+        let extraKeys = extras.map { raw in
+            KeySpec(
+                id: "extra_\(raw)",
+                kind: .character(raw),
+                displayLabel: raw,
+                accents: accents(for: raw, uppercase: false)
+            )
+        }
+        let centerKeys = (hasSpace ? [spaceKey] : []) + extraKeys
 
-        if case .sixKeycapsFlush = row4Style {
-            // Unfolded Landscape (IMG_0119): ALL keycaps flush!
-            // Letters: [123] [🌐] [😀] [     Space (DA/EN)     ] [🎙] [↩]
-            // 123/#+=: [ABC] [🌐] [          Space (DA/EN)     ] [🎙] [↩]
-            keys.append(KeySpec(
-                id: "mode_\(modeLabel)",
-                kind: .modeSwitch(modeTarget, label: modeLabel),
-                displayLabel: modeLabel
-            ))
-            keys.append(KeySpec(
-                id: "globe",
-                kind: .globe,
-                sfSymbol: "globe",
-                isBareGlyph: false
-            ))
-            if includeEmoji {
-                keys.append(KeySpec(
-                    id: "emoji",
-                    kind: .emojiSwitch,
-                    sfSymbol: "face.smiling"
-                ))
+        var keys: [KeySpec] = []
+        if case .sixKeycapsFlush = bottom.row4Style {
+            // Unfolded landscape: every key is a keycap.
+            // [123] [globe] [emoji] [space + extras] [mic] [return]
+            keys.append(modeKey)
+            if bottom.showsGlobe {
+                keys.append(KeySpec(id: "globe", kind: .globe, sfSymbol: "globe", isBareGlyph: false))
             }
-            keys.append(KeySpec(
-                id: "space",
-                kind: .space,
-                displayLabel: ""
-            ))
-            keys.append(KeySpec(
-                id: "mic",
-                kind: .dictationMic,
-                sfSymbol: "mic",
-                isBareGlyph: false
-            ))
-            keys.append(KeySpec(
-                id: "return",
-                kind: .primaryAction,
-                sfSymbol: returnAppearance.symbolName
-            ))
+            if includeEmoji { keys.append(emojiKey) }
+            keys.append(contentsOf: centerKeys)
+            if bottom.showsMic {
+                keys.append(KeySpec(id: "mic", kind: .dictationMic, sfSymbol: "mic", isBareGlyph: false))
+            }
+            keys.append(returnKey)
         } else {
-            // Bare flanking / bottom-chin Globe & Mic:
-            // [globe (bare)] [123] [😀?] [Space (DA/EN)] [Return] [mic (bare)]
-            keys.append(KeySpec(
-                id: "globe",
-                kind: .globe,
-                sfSymbol: "globe",
-                isBareGlyph: true
-            ))
-            keys.append(KeySpec(
-                id: "mode_\(modeLabel)",
-                kind: .modeSwitch(modeTarget, label: modeLabel),
-                displayLabel: modeLabel
-            ))
-            if includeEmoji {
-                keys.append(KeySpec(
-                    id: "emoji",
-                    kind: .emojiSwitch,
-                    sfSymbol: "face.smiling"
-                ))
+            // Bare globe and mic glyphs in the flanks or the chin:
+            // [globe] [123] [emoji] [space + extras] [return] [mic]
+            if bottom.showsGlobe {
+                keys.append(KeySpec(id: "globe", kind: .globe, sfSymbol: "globe", isBareGlyph: true))
             }
-            keys.append(KeySpec(
-                id: "space",
-                kind: .space,
-                displayLabel: ""
-            ))
-            keys.append(KeySpec(
-                id: "return",
-                kind: .primaryAction,
-                sfSymbol: returnAppearance.symbolName
-            ))
-            keys.append(KeySpec(
-                id: "mic",
-                kind: .dictationMic,
-                sfSymbol: "mic",
-                isBareGlyph: true
-            ))
+            keys.append(modeKey)
+            if includeEmoji { keys.append(emojiKey) }
+            keys.append(contentsOf: centerKeys)
+            keys.append(returnKey)
+            if bottom.showsMic {
+                keys.append(KeySpec(id: "mic", kind: .dictationMic, sfSymbol: "mic", isBareGlyph: true))
+            }
         }
 
-        return KeyRowSpec(layoutKind: .row4Stock(hasEmojiKey: includeEmoji, style: row4Style), keys: keys)
+        return KeyRowSpec(
+            layoutKind: .row4Stock(
+                hasEmojiKey: includeEmoji,
+                hasGlobe: bottom.showsGlobe,
+                hasMic: bottom.showsMic,
+                hasSpace: hasSpace,
+                centerKeyCount: centerKeys.count,
+                style: bottom.row4Style
+            ),
+            keys: keys
+        )
     }
 }

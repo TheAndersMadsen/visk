@@ -1,8 +1,9 @@
 # Visk server
 
 The iPhone keyboard doesn't run the speech model on the phone. It streams audio to this server, which
-runs Visk Danglish Turbo with whisper.cpp and sends the text back while you talk. It only needs a CPU,
-so a small Linux box at home is enough.
+runs Visk Danglish Turbo with whisper.cpp and sends the text back while you talk. A small Linux box at
+home is enough. It runs on a CPU. With a GPU it can use the most accurate settings below (full encoder
+window, beam search) and still return the final text about 1.5 s after you stop talking.
 
 ## Build
 
@@ -16,6 +17,11 @@ cargo build --release
 ```
 
 Set `VISK_WHISPER_ROOT` if your whisper.cpp checkout lives somewhere else.
+
+For a GPU on Linux, add `-DGGML_VULKAN=ON` to the first `cmake` line. That needs the Vulkan headers,
+the SPIRV headers and `glslc`. The server links the Vulkan backend when it finds it and falls back to the
+CPU if the GPU can't load the model. On a CPU-only box, `VISK_FINAL_AUDIO_CTX=dynamic` and
+`VISK_BEAM_SIZE=1` keep it fast at some cost in accuracy.
 
 ## Run
 
@@ -38,6 +44,9 @@ The first start writes a token to `server_token`. The iPhone app needs it.
 | `VISK_DICT_PATH` | `dictionary.json` | Your own words and snippets |
 | `VISK_THREADS` | `8` | CPU threads for Whisper |
 | `VISK_FLASH_ATTN` | `true` | Flash attention in whisper.cpp |
+| `VISK_GPU` | `true` | Use the GPU backend whisper.cpp was built with |
+| `VISK_BEAM_SIZE` | `5` | Beam width for the final text. `1` is greedy: faster, less accurate |
+| `VISK_FINAL_AUDIO_CTX` | `full` | `dynamic` crops the encoder window on short clips. Faster on a CPU, less accurate |
 
 To run it in the background, copy [`visk-server.service`](visk-server.service) to
 `~/.config/systemd/user/`, edit the paths, and run `systemctl --user enable --now visk-server`.

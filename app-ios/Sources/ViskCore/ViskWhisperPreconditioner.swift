@@ -1,16 +1,19 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
-/// Zero-allocation Float32 audio preconditioning & resampling engine (any hardware rate -> 16 kHz mono Int16 LE).
+/// Audio preconditioning for the Visk server: any hardware rate -> 16 kHz mono Int16 LE.
 ///
-/// Signal Chain (100% Float32/Double BEFORE Int16 quantization):
-/// 1. 90 Hz 4th-order Butterworth HPF (2 cascaded biquads at input rate — kills DC, handling rumble, plosives & Taptic thumps)
-/// 2. 7.2 kHz 2nd-order Butterworth anti-aliasing LPF (when downsampling) + phase-continuous linear resampler -> 16 kHz Float32
-/// 3. 5 ms lookahead (80 samples @ 16 kHz) peak-envelope + C1 soft-knee `tanh` transient limiter (ceiling -6 dBFS)
-/// 4. Noise-gated adaptive RMS AGC targeting -18 dBFS (up to +12 dB normal, +30 dB Whisper Mode) with click-immune
-///    median-of-subframes RMS & noise-floor freeze (never boosts silence into hiss!)
-/// 5. Post-AGC C1 soft-knee `tanh` safety ceiling (-6 dBFS) + true calibrated post-AGC linear RMS output
-/// 6. Rounded + TPDF-dithered Float32 -> Int16 quantization (eliminates raw truncation dead-zone, preserves ~12-14 ENOB)
+/// Normal mode keeps speech as clean as possible. Whisper is trained on clean 16 kHz audio, and in offline tests
+/// the earlier chain (7.2 kHz biquad + linear resampler, lookahead limiter, syllabic AGC, `tanh` ceiling) raised
+/// the word error rate by 10-15% relative. Any time-varying gain hurt, even a slow boost-only one, while
+/// unprocessed audio 20 dB below normal recording level transcribed as well as normal-level audio. So:
+/// 1. One-pole DC blocker (20 Hz)
+/// 2. Kaiser-windowed sinc resampler to 16 kHz (passband to about 7.4 kHz, stopband from about 8.2 kHz)
+/// 3. Rounded + TPDF-dithered Float32 -> Int16, no gain
+///
+/// Whisper Mode keeps its 90 Hz 4th-order HPF, 5 ms lookahead `tanh` limiter and fast noise-gated AGC
+/// (up to +30 dB), because whispered speech has to be lifted far above the room noise. It shares the resampler.
 public final class ViskWhisperPreconditioner {
     public struct Diagnostics: Sendable {
         public let currentGainDB: Float
@@ -48,21 +51,6 @@ public final class ViskWhisperPreconditioner {
             reset()
         }
 
-        mutating func configureLowPass(cutoffHz: Double, sampleRate: Double, q: Double) {
-            let clampedCutoff = min(cutoffHz, sampleRate * 0.45)
-            let omega = 2.0 * Double.pi * clampedCutoff / sampleRate
-            let sinW = sin(omega)
-            let cosW = cos(omega)
-            let alpha = sinW / (2.0 * q)
-            let a0 = 1.0 + alpha
-            b0 = ((1.0 - cosW) * 0.5) / a0
-            b1 = (1.0 - cosW) / a0
-            b2 = b0
-            a1 = (-2.0 * cosW) / a0
-            a2 = (1.0 - alpha) / a0
-            reset()
-        }
-
         @inline(__always)
         mutating func process(_ sample: Double) -> Double {
             let y = b0 * sample + z1
@@ -76,31 +64,33 @@ public final class ViskWhisperPreconditioner {
     public static let targetSampleRate: Double = 16_000.0
     private static let ceilingLinear: Float = 0.50118723 // -6.0 dBFS
     private static let kneeLinear: Float = 0.32577170    // 0.65 * ceiling (-9.74 dBFS)
-    private static let targetRMSLinear: Float = 0.12589254 // -18.0 dBFS
-    private static let maxGainNormal: Float = 3.9810717  // +12.0 dB
+    private static let targetRMSLinear: Float = 0.12589254 // -18.0 dBFS (Whisper Mode AGC)
     private static let maxGainWhisper: Float = 31.622776 // +30.0 dB
     private static let minGainLinear: Float = 0.25118864 // -12.0 dB
     private static let lookaheadSamples: Int = 80        // 5.0 ms @ 16 kHz
     private static let agcFrameSamples: Int = 160        // 10.0 ms @ 16 kHz (4 x 2.5 ms sub-frames)
 
     // Mode configuration
-    public var whisperMode: Bool
+    public var whisperMode: Bool {
+        didSet {
+            if whisperMode != oldValue {
+                resetLookahead()
+                agcFramePos = 0
+                currentGain = 1.0
+            }
+        }
+    }
 
     // Input rate & filter states
     private var inputRate: Double = 48_000.0
-    private var ratio: Double = 3.0
-    private var isUnityRate: Bool = false
-    private var needsLowPass: Bool = true
+    private var resampler = ViskSincResampler(inputRate: 48_000.0, outputRate: 16_000.0)
     private var hpf1 = Biquad()
     private var hpf2 = Biquad()
-    private var aaLpf = Biquad()
+    private var dcCoeff: Float = 0.9974
+    private var dcPrevInput: Float = 0.0
+    private var dcPrevOutput: Float = 0.0
 
-    // Phase-continuous resampler state
-    private var resamplePhase: Double = 0.0
-    private var prevResampleSample: Float = 0.0
-    private var hasPrevResampleSample: Bool = false
-
-    // 5 ms lookahead transient limiter ring buffer
+    // 5 ms lookahead transient limiter ring buffer (Whisper Mode)
     private var lookaheadDelay: [Float] = Array(repeating: 0.0, count: 80)
     private var lookaheadAbs: [Float] = Array(repeating: 0.0, count: 80)
     private var lookaheadIndex: Int = 0
@@ -109,7 +99,7 @@ public final class ViskWhisperPreconditioner {
     private let lookaheadReleaseCoeff: Float = Float(exp(-1.0 / (0.025 * 16_000.0)))
     private let lookaheadAttackCoeff: Float = Float(exp(-1.0 / (0.0015 * 16_000.0)))
 
-    // Noise-gated adaptive RMS AGC state (10 ms frames)
+    // Whisper Mode noise-gated AGC state (10 ms frames)
     private var agcFrameBuffer: [Float] = Array(repeating: 0.0, count: 160)
     private var agcFramePos: Int = 0
     private var noiseFloorRMS: Float = 0.0005 // -66 dBFS conservative start
@@ -122,7 +112,7 @@ public final class ViskWhisperPreconditioner {
     // Zero-allocation fast TPDF dither PRNG (xorshift64*)
     private var prngState: UInt64 = 0x9E37_79B9_7F4A_7C15
 
-    // Pre-allocated scratch arrays (zero per-callback allocations after init)
+    // Pre-allocated scratch arrays (no per-callback allocations after warm-up)
     private var monoScratch: [Float] = Array(repeating: 0.0, count: 4096)
     private var resampledScratch: [Float] = Array(repeating: 0.0, count: 4096)
     private var outInt16Scratch: [Int16] = Array(repeating: 0, count: 4096)
@@ -145,44 +135,28 @@ public final class ViskWhisperPreconditioner {
 
     public func configure(inputSampleRate: Double) {
         let safeRate = max(8_000.0, inputSampleRate.isFinite ? inputSampleRate : 48_000.0)
+        if safeRate != inputRate {
+            resampler = ViskSincResampler(inputRate: safeRate, outputRate: Self.targetSampleRate)
+        }
         inputRate = safeRate
-        ratio = safeRate / Self.targetSampleRate
-        isUnityRate = abs(safeRate - Self.targetSampleRate) < 1.0
-        needsLowPass = safeRate > (Self.targetSampleRate * 1.01)
 
         // Exact 4th-order Butterworth HPF Q-factors: Q1 = 1/(2*cos(3pi/8)), Q2 = 1/(2*cos(pi/8))
         hpf1.configureHighPass(cutoffHz: 90.0, sampleRate: safeRate, q: 0.541196100146197)
         hpf2.configureHighPass(cutoffHz: 90.0, sampleRate: safeRate, q: 1.3065629648763766)
-
-        // 2nd-order Butterworth anti-aliasing LPF at 7.2 kHz (clean speech passband, anti-aliased below 8 kHz Nyquist)
-        if needsLowPass {
-            let cutoff = min(7_200.0, Self.targetSampleRate * 0.45)
-            aaLpf.configureLowPass(cutoffHz: cutoff, sampleRate: safeRate, q: 1.0 / sqrt(2.0))
-        } else {
-            aaLpf.reset()
-        }
-
-        resamplePhase = 0.0
-        prevResampleSample = 0.0
-        hasPrevResampleSample = false
+        dcCoeff = Float(1.0 - 2.0 * Double.pi * 20.0 / safeRate)
+        dcPrevInput = 0.0
+        dcPrevOutput = 0.0
+        resampler.reset()
     }
 
-    /// Resets dynamic state (AGC, noise floor, lookahead delay, filter histories) cleanly for a brand-new capture session.
+    /// Resets dynamic state (gain, noise floor, lookahead delay, filter histories) for a brand-new capture session.
     public func resetDynamics() {
         hpf1.reset()
         hpf2.reset()
-        aaLpf.reset()
-        resamplePhase = 0.0
-        prevResampleSample = 0.0
-        hasPrevResampleSample = false
-
-        for i in 0..<Self.lookaheadSamples {
-            lookaheadDelay[i] = 0.0
-            lookaheadAbs[i] = 0.0
-        }
-        lookaheadIndex = 0
-        lookaheadPeakEnv = 0.0
-        lookaheadGainEnv = 1.0
+        dcPrevInput = 0.0
+        dcPrevOutput = 0.0
+        resampler.reset()
+        resetLookahead()
 
         agcFramePos = 0
         noiseFloorRMS = 0.0005
@@ -193,8 +167,18 @@ public final class ViskWhisperPreconditioner {
         lastPostAGCRMS = 0.0
     }
 
+    private func resetLookahead() {
+        for i in 0..<Self.lookaheadSamples {
+            lookaheadDelay[i] = 0.0
+            lookaheadAbs[i] = 0.0
+        }
+        lookaheadIndex = 0
+        lookaheadPeakEnv = 0.0
+        lookaheadGainEnv = 1.0
+    }
+
     /// Processes an `AVAudioPCMBuffer` (Float32 or Int16, mono or multi-channel, any hardware rate) into
-    /// preconditioned 16 kHz mono Int16 LE PCM and invokes `consumer` with the raw bytes and true linear post-AGC RMS.
+    /// preconditioned 16 kHz mono Int16 LE PCM and invokes `consumer` with the raw bytes and the output RMS.
     public func process(
         buffer: AVAudioPCMBuffer,
         consumer: (_ pcmBytes: UnsafeRawBufferPointer, _ postAGCRMS: Float) -> Void
@@ -269,36 +253,34 @@ public final class ViskWhisperPreconditioner {
         processMonoScratch(frameCount: frameCount, consumer: consumer)
     }
 
-    /// Flushes any buffered lookahead + partial 10 ms AGC frame tail at the end of an utterance
-    /// so the final 10-15 ms of spoken consonants are never truncated.
+    /// Flushes the resampler lookahead, plus the limiter lookahead and partial 10 ms AGC frame in Whisper Mode, at the
+    /// end of an utterance so the final consonants are never truncated. The resampler state is left untouched, so a
+    /// continuously running capture (pre-roll) carries on seamlessly.
     public func flush(
         consumer: (_ pcmBytes: UnsafeRawBufferPointer, _ postAGCRMS: Float) -> Void
     ) {
-        let flushCount = Self.lookaheadSamples + agcFramePos
-        guard flushCount > 0 else { return }
+        let tailCount = resampler.renderTail(into: &resampledScratch)
+        let maxOut = tailCount + Self.lookaheadSamples + 2 * Self.agcFrameSamples
+        ensureOutInt16Capacity(maxOut)
 
-        let totalNeeded = Self.lookaheadSamples + Self.agcFrameSamples
-        if resampledScratch.count < totalNeeded {
-            resampledScratch = Array(repeating: 0.0, count: totalNeeded)
-        }
-        for i in 0..<Self.lookaheadSamples {
-            resampledScratch[i] = 0.0
-        }
         var outCount = 0
         var postSumSq: Double = 0.0
-        ensureOutInt16Capacity(totalNeeded)
 
-        for i in 0..<Self.lookaheadSamples {
-            let limited = processLookaheadSample(resampledScratch[i])
-            agcFrameBuffer[agcFramePos] = limited
-            agcFramePos += 1
-            if agcFramePos >= Self.agcFrameSamples {
-                processCompletedAGCFrame(outCount: &outCount, postSumSq: &postSumSq)
-                agcFramePos = 0
+        for i in 0..<tailCount {
+            pushResampledSample(resampledScratch[i], outCount: &outCount, postSumSq: &postSumSq)
+        }
+        if whisperMode {
+            for _ in 0..<Self.lookaheadSamples {
+                agcFrameBuffer[agcFramePos] = processLookaheadSample(0.0)
+                agcFramePos += 1
+                if agcFramePos >= Self.agcFrameSamples {
+                    processCompletedAGCFrame(outCount: &outCount, postSumSq: &postSumSq)
+                    agcFramePos = 0
+                }
             }
         }
 
-        // Flush any partial residual (<160 samples) using currentGain directly (no extra zero padding!)
+        // Flush any partial residual (<160 samples) with the current gain (no extra zero padding)
         if agcFramePos > 0 {
             let g = currentGain
             for i in 0..<agcFramePos {
@@ -326,74 +308,39 @@ public final class ViskWhisperPreconditioner {
         frameCount: Int,
         consumer: (_ pcmBytes: UnsafeRawBufferPointer, _ postAGCRMS: Float) -> Void
     ) {
-        // Stage 1 & 2a: 90 Hz 4th-order Butterworth HPF + 7.2 kHz anti-aliasing LPF at inputSampleRate
-        if needsLowPass {
+        // Stage 1: 90 Hz 4th-order HPF (Whisper Mode) or 20 Hz DC blocker (normal), at the input rate
+        if whisperMode {
             for i in 0..<frameCount {
-                let s0 = Double(monoScratch[i])
-                let s1 = hpf1.process(s0)
-                let s2 = hpf2.process(s1)
-                let s3 = aaLpf.process(s2)
-                monoScratch[i] = Float(s3)
+                monoScratch[i] = Float(hpf2.process(hpf1.process(Double(monoScratch[i]))))
             }
         } else {
+            let r = dcCoeff
+            var x1 = dcPrevInput
+            var y1 = dcPrevOutput
             for i in 0..<frameCount {
-                let s0 = Double(monoScratch[i])
-                let s1 = hpf1.process(s0)
-                let s2 = hpf2.process(s1)
-                monoScratch[i] = Float(s2)
+                let x = monoScratch[i]
+                let y = x - x1 + r * y1
+                x1 = x
+                y1 = y
+                monoScratch[i] = y
             }
+            dcPrevInput = x1
+            dcPrevOutput = y1
         }
 
-        // Stage 2b: Phase-continuous linear resampler -> 16 kHz Float32
-        let maxResampled = Int(ceil(Double(frameCount) / ratio)) + 4
-        if resampledScratch.count < maxResampled {
-            resampledScratch = Array(repeating: 0.0, count: maxResampled)
+        // Stage 2: Kaiser-windowed sinc resampler -> 16 kHz Float32
+        let resampledCount = monoScratch.withUnsafeBufferPointer { buf in
+            resampler.process(buf.baseAddress!, count: frameCount, into: &resampledScratch)
         }
-
-        var resampledCount = 0
-        if isUnityRate {
-            for i in 0..<frameCount {
-                resampledScratch[i] = monoScratch[i]
-            }
-            resampledCount = frameCount
-        } else {
-            if !hasPrevResampleSample {
-                prevResampleSample = monoScratch[0]
-                hasPrevResampleSample = true
-            }
-            var pos = resamplePhase
-            let limit = Double(frameCount)
-            while pos < limit {
-                let idx = Int(floor(pos))
-                let frac = Float(pos - Double(idx))
-                let s0: Float = (idx >= 0) ? monoScratch[idx] : prevResampleSample
-                let s1: Float = (idx + 1 < frameCount) ? monoScratch[idx + 1] : monoScratch[frameCount - 1]
-                resampledScratch[resampledCount] = s0 + (s1 - s0) * frac
-                resampledCount += 1
-                pos += ratio
-            }
-            resamplePhase = pos - limit
-            prevResampleSample = monoScratch[frameCount - 1]
-        }
-
         guard resampledCount > 0 else { return }
 
         // Ensure output scratch can hold all completed 10 ms frames from this callback
-        let maxOut = resampledCount + Self.agcFrameSamples
-        ensureOutInt16Capacity(maxOut)
+        ensureOutInt16Capacity(resampledCount + Self.agcFrameSamples)
 
         var outCount = 0
         var postSumSq: Double = 0.0
-
-        // Stage 3, 4, 5, 6: Lookahead limiter -> 10 ms Noise-Gated AGC -> Soft-Knee Ceiling -> TPDF Dithered Int16
         for i in 0..<resampledCount {
-            let preLimited = processLookaheadSample(resampledScratch[i])
-            agcFrameBuffer[agcFramePos] = preLimited
-            agcFramePos += 1
-            if agcFramePos >= Self.agcFrameSamples {
-                processCompletedAGCFrame(outCount: &outCount, postSumSq: &postSumSq)
-                agcFramePos = 0
-            }
+            pushResampledSample(resampledScratch[i], outCount: &outCount, postSumSq: &postSumSq)
         }
 
         guard outCount > 0 else { return }
@@ -407,13 +354,42 @@ public final class ViskWhisperPreconditioner {
         }
     }
 
+    /// Stage 3: normal mode quantizes the clean signal directly; Whisper Mode runs the lookahead limiter and the
+    /// noise-gated AGC first.
+    @inline(__always)
+    private func pushResampledSample(_ sample: Float, outCount: inout Int, postSumSq: inout Double) {
+        guard whisperMode else {
+            postSumSq += Double(sample) * Double(sample)
+            outInt16Scratch[outCount] = quantizeDitheredInt16(sample)
+            outCount += 1
+            return
+        }
+        agcFrameBuffer[agcFramePos] = processLookaheadSample(sample)
+        agcFramePos += 1
+        if agcFramePos >= Self.agcFrameSamples {
+            processCompletedAGCFrame(outCount: &outCount, postSumSq: &postSumSq)
+            agcFramePos = 0
+        }
+    }
+
     private func ensureOutInt16Capacity(_ needed: Int) {
         if outInt16Scratch.count < needed {
             outInt16Scratch = Array(repeating: 0, count: needed)
         }
     }
 
-    /// Stage 3: 5 ms lookahead peak-envelope + C1 soft-knee tanh transient limiter (ceiling -6 dBFS).
+    /// Adaptive noise-floor tracker (tracks down fast, tracks steady room noise up very slowly).
+    @inline(__always)
+    private func trackNoiseFloor(_ rms: Float) {
+        if rms < noiseFloorRMS {
+            noiseFloorRMS = noiseFloorRMS * 0.85 + rms * 0.15
+        } else if rms < noiseFloorRMS * 2.2 {
+            noiseFloorRMS = noiseFloorRMS * 0.996 + rms * 0.004
+        }
+        noiseFloorRMS = max(0.0001, min(0.015, noiseFloorRMS))
+    }
+
+    /// Whisper Mode: 5 ms lookahead peak-envelope + C1 soft-knee tanh transient limiter (ceiling -6 dBFS).
     @inline(__always)
     private func processLookaheadSample(_ incoming: Float) -> Float {
         let delayed = lookaheadDelay[lookaheadIndex]
@@ -447,7 +423,7 @@ public final class ViskWhisperPreconditioner {
         return Self.softKneeTanhLimit(delayed * lookaheadGainEnv)
     }
 
-    /// Stage 4 + 5 + 6: Click-immune median-of-subframes noise-gated AGC -> post-AGC soft-knee ceiling -> TPDF Int16.
+    /// Whisper Mode: click-immune median-of-subframes noise-gated AGC -> post-AGC soft-knee ceiling -> TPDF Int16.
     private func processCompletedAGCFrame(outCount: inout Int, postSumSq: inout Double) {
         // Compute 4 x 2.5 ms (40-sample) sub-frame RMS values so 2-5 ms mechanical clicks cannot starve AGC!
         var r0: Float = 0.0
@@ -474,17 +450,11 @@ public final class ViskWhisperPreconditioner {
         if b > c { swap(&b, &c) }
         let robustRMS = b
 
-        // Adaptive noise-floor tracker (tracks down fast, tracks steady room noise up very slowly)
-        if robustRMS < noiseFloorRMS {
-            noiseFloorRMS = noiseFloorRMS * 0.85 + robustRMS * 0.15
-        } else if robustRMS < noiseFloorRMS * 2.2 {
-            noiseFloorRMS = noiseFloorRMS * 0.996 + robustRMS * 0.004
-        }
-        noiseFloorRMS = max(0.0001, min(0.015, noiseFloorRMS))
+        trackNoiseFloor(robustRMS)
 
-        let minSpeechRMS: Float = whisperMode ? 0.00141 : 0.00398 // -57 dBFS (Whisper) / -48 dBFS (Normal)
-        let snrMargin: Float = whisperMode ? 1.8 : 2.2            // +5.1 dB / +6.8 dB above noise floor
-        let maxGain: Float = whisperMode ? Self.maxGainWhisper : Self.maxGainNormal
+        let minSpeechRMS: Float = 0.00141 // -57 dBFS
+        let snrMargin: Float = 1.8        // +5.1 dB above noise floor
+        let maxGain = Self.maxGainWhisper
         let gateThreshold = max(minSpeechRMS, noiseFloorRMS * snrMargin)
 
         prevAppliedGain = currentGain
@@ -493,12 +463,8 @@ public final class ViskWhisperPreconditioner {
             isGateOpen = true
             silenceHangoverFrames = 0
             let desiredGain = max(Self.minGainLinear, min(maxGain, Self.targetRMSLinear / max(robustRMS, 1e-6)))
-            let alpha: Float
-            if desiredGain > currentGain {
-                alpha = whisperMode ? 0.22 : 0.10 // Brisk ~45 ms rise for whispers, smooth ~100 ms normal
-            } else {
-                alpha = 0.28 // Fast ~35 ms gain reduction for loud syllables
-            }
+            // Brisk ~45 ms rise for whispers, fast ~35 ms gain reduction for loud syllables
+            let alpha: Float = desiredGain > currentGain ? 0.22 : 0.28
             currentGain += (desiredGain - currentGain) * alpha
         } else {
             isGateOpen = false
@@ -560,5 +526,188 @@ public final class ViskWhisperPreconditioner {
         let mixed = x &* 0x2545_F491_4F6C_DD1D
         // Top 24 bits -> exact [0, 1) IEEE-754 mantissa
         return Float(mixed >> 40) * (1.0 / 16_777_216.0)
+    }
+}
+
+/// Kaiser-windowed sinc resampler (bandlimited interpolation) for streaming mono Float32 audio.
+/// The cutoff sits at 97% of the lower Nyquist rate; at 16 kHz output the passband reaches about 7.4 kHz and
+/// the stopband (about -70 dB) starts near 8.2 kHz. The WebAudio bridge (`WKAudioBridge`) runs the same design.
+final class ViskSincResampler {
+    let isUnity: Bool
+    private let step: Double          // input samples per output sample
+    private let halfWidth: Int        // kernel half-width in input samples
+    private static let tableResolution: Int = 64 // table points per input sample
+    private var table: [Float]
+    private var kernel: [Float]       // integer ratios (48 -> 16 kHz): one fixed polyphase kernel, no interpolation
+    private var tapIndex: [Float]     // fractional path scratch: table positions and weights of one kernel
+    private var tapWeight: [Float]
+    private var history: [Float]
+    private var historyCount: Int
+    private var position: Double      // input position (history index) of the next output sample
+
+    init(inputRate: Double, outputRate: Double) {
+        step = inputRate / outputRate
+        isUnity = abs(step - 1.0) < 1e-6
+        let cutoff = 0.485 * min(1.0, outputRate / inputRate) // cycles per input sample
+        halfWidth = Int((20.7 / cutoff).rounded(.up))
+        let beta = 6.76
+        let i0Beta = Self.besselI0(beta)
+        let hw = halfWidth
+        let resolution = Self.tableResolution
+        let count = hw * resolution + 2
+        var tab = [Float](repeating: 0.0, count: count)
+        for k in 0..<count {
+            let x = Double(k) / Double(resolution)
+            if x >= Double(hw) { break }
+            let u = x / Double(hw)
+            let arg = 2.0 * cutoff * x
+            let sinc = arg == 0 ? 1.0 : sin(Double.pi * arg) / (Double.pi * arg)
+            tab[k] = Float(2.0 * cutoff * sinc * Self.besselI0(beta * (1.0 - u * u).squareRoot()) / i0Beta)
+        }
+        var ker: [Float] = []
+        if !isUnity, step == step.rounded() {
+            ker = (-hw...hw).map { tab[abs($0) * resolution] }
+            let sum = ker.reduce(0, +)
+            if sum > 0 { ker = ker.map { $0 / sum } }
+        }
+        table = tab
+        kernel = ker
+        tapIndex = [Float](repeating: 0.0, count: 2 * hw + 2)
+        tapWeight = [Float](repeating: 0.0, count: 2 * hw + 2)
+        history = [Float](repeating: 0.0, count: 8192)
+        historyCount = hw
+        position = Double(hw)
+    }
+
+    /// Starts a new stream: clears the history to silence.
+    func reset() {
+        for i in 0..<min(history.count, historyCount + halfWidth) { history[i] = 0.0 }
+        historyCount = halfWidth
+        position = Double(halfWidth)
+    }
+
+    /// Appends `count` input samples and writes every output sample that is now complete into `output`
+    /// (grown when needed). Returns the number of samples written.
+    func process(_ input: UnsafePointer<Float>, count: Int, into output: inout [Float]) -> Int {
+        if isUnity {
+            if output.count < count { output = [Float](repeating: 0.0, count: count) }
+            for i in 0..<count { output[i] = input[i] }
+            return count
+        }
+        ensureHistoryCapacity(historyCount + count)
+        let base = historyCount
+        history.withUnsafeMutableBufferPointer { h in
+            for i in 0..<count { h[base + i] = input[i] }
+        }
+        historyCount += count
+
+        var t = position
+        let produced = render(available: historyCount, position: &t, into: &output)
+        position = t
+
+        // Drop input that no future output sample needs.
+        let drop = Int((position - Double(halfWidth)).rounded(.down))
+        if drop > 0 {
+            let keep = historyCount - drop
+            history.withUnsafeMutableBufferPointer { h in
+                guard let p = h.baseAddress else { return }
+                memmove(p, p + drop, keep * MemoryLayout<Float>.size)
+            }
+            historyCount = keep
+            position -= Double(drop)
+        }
+        return produced
+    }
+
+    /// Renders the output samples still held back for lookahead as if the input ended in silence.
+    /// Leaves the stream state untouched.
+    func renderTail(into output: inout [Float]) -> Int {
+        if isUnity { return 0 }
+        let padded = historyCount + halfWidth
+        ensureHistoryCapacity(padded)
+        let start = historyCount
+        history.withUnsafeMutableBufferPointer { h in
+            for i in start..<padded { h[i] = 0.0 }
+        }
+        var t = position
+        return render(available: padded, position: &t, into: &output)
+    }
+
+    private func ensureHistoryCapacity(_ needed: Int) {
+        if history.count < needed {
+            history.append(contentsOf: [Float](repeating: 0.0, count: needed - history.count + 4096))
+        }
+    }
+
+    /// The inner products run through vDSP, so the resampler stays cheap on the real-time audio thread even in
+    /// unoptimized Debug builds.
+    private func render(available: Int, position t: inout Double, into output: inout [Float]) -> Int {
+        let hw = Double(halfWidth)
+        let last = Double(available - 1)
+        guard t + hw <= last else { return 0 }
+        let maxOut = Int(((last - hw - t) / step).rounded(.down)) + 2
+        if output.count < maxOut { output = [Float](repeating: 0.0, count: maxOut) }
+        let step = self.step
+        var produced = 0
+        if !kernel.isEmpty {
+            // Integer ratio: every output sample sits on an input sample, so one fixed kernel covers all of them.
+            let taps = vDSP_Length(kernel.count)
+            history.withUnsafeBufferPointer { h in
+                kernel.withUnsafeBufferPointer { ker in
+                    output.withUnsafeMutableBufferPointer { out in
+                        guard let hp = h.baseAddress, let kp = ker.baseAddress, let op = out.baseAddress else { return }
+                        while t + hw <= last {
+                            vDSP_dotpr(kp, 1, hp + (Int(t) - halfWidth), 1, op + produced, taps)
+                            produced += 1
+                            t += step
+                        }
+                    }
+                }
+            }
+            return produced
+        }
+        // Fractional ratio (for example 44.1 -> 16 kHz): interpolate the kernel from the table per output sample.
+        let tableCount = vDSP_Length(table.count)
+        var inc = Float(Self.tableResolution)
+        history.withUnsafeBufferPointer { h in
+            table.withUnsafeBufferPointer { tab in
+                tapIndex.withUnsafeMutableBufferPointer { idx in
+                    tapWeight.withUnsafeMutableBufferPointer { wts in
+                        output.withUnsafeMutableBufferPointer { out in
+                            guard let hp = h.baseAddress, let tp = tab.baseAddress, let ip = idx.baseAddress,
+                                  let wp = wts.baseAddress, let op = out.baseAddress else { return }
+                            while t + hw <= last {
+                                let j0 = Int((t - hw).rounded(.up))
+                                let n = vDSP_Length(Int((t + hw).rounded(.down)) - j0 + 1)
+                                var start = Float((Double(j0) - t) * Double(Self.tableResolution))
+                                vDSP_vramp(&start, &inc, ip, 1, n)
+                                vDSP_vabs(ip, 1, ip, 1, n)
+                                vDSP_vlint(tp, ip, 1, wp, 1, n, tableCount)
+                                var acc: Float = 0.0
+                                var wsum: Float = 0.0
+                                vDSP_dotpr(wp, 1, hp + j0, 1, &acc, n)
+                                vDSP_sve(wp, 1, &wsum, n)
+                                op[produced] = wsum > 0 ? acc / wsum : 0.0
+                                produced += 1
+                                t += step
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return produced
+    }
+
+    private static func besselI0(_ x: Double) -> Double {
+        var sum = 1.0
+        var term = 1.0
+        for k in 1..<64 {
+            let h = x / Double(2 * k)
+            term *= h * h
+            sum += term
+            if term < sum * 1e-12 { break }
+        }
+        return sum
     }
 }
