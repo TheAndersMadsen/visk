@@ -1,5 +1,5 @@
 //! Low-level FFI bindings to `csrc/whisper_shim.c` plus RAII lifetime guards.
-//! CPU only (`use_gpu` is always false in the C shim).
+//! `use_gpu` picks the GPU backend whisper.cpp was built with; the VAD always runs on the CPU.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_float, c_int};
@@ -184,7 +184,7 @@ pub struct WhisperContextGuard {
 unsafe impl Send for WhisperContextGuard {}
 
 impl WhisperContextGuard {
-    pub fn from_file(model_path: &Path, flash_attn: bool) -> Result<Self> {
+    pub fn from_file(model_path: &Path, use_gpu: bool, flash_attn: bool) -> Result<Self> {
         if !model_path.exists() {
             return Err(anyhow!(
                 "Whisper model file does not exist: {}",
@@ -192,7 +192,7 @@ impl WhisperContextGuard {
             ));
         }
         let c_path = path_to_cstring(model_path)?;
-        let raw = unsafe { codictate_whisper_init_from_file(c_path.as_ptr(), false, flash_attn) };
+        let raw = unsafe { codictate_whisper_init_from_file(c_path.as_ptr(), use_gpu, flash_attn) };
         let ptr = NonNull::new(raw).ok_or_else(|| {
             anyhow!(
                 "whisper_init_from_file_with_params_no_state failed for {}",

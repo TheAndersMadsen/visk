@@ -1,7 +1,31 @@
 import UIKit
 
+/// One slot in the suggestion bar.
+public struct ViskSuggestion: Equatable, Sendable, ExpressibleByStringLiteral {
+    public enum Kind: Equatable, Sendable {
+        /// A completion or prediction. Tapping inserts it.
+        case plain
+        /// Exactly what the user typed, shown in quotes. Tapping keeps it and stops autocorrect.
+        case verbatim
+        /// The word that space will put in. Drawn highlighted, like the stock keyboard.
+        case autocorrect
+    }
+
+    public let text: String
+    public let kind: Kind
+
+    public init(_ text: String, kind: Kind = .plain) {
+        self.text = text
+        self.kind = kind
+    }
+
+    public init(stringLiteral value: String) {
+        self.init(value)
+    }
+}
+
 public enum ViskTopBarMode: Equatable, Sendable {
-    case idle(predictions: [String])
+    case idle(predictions: [ViskSuggestion])
     case listening(partialText: String, elapsedSeconds: Int, isProcessing: Bool, demoWave: Bool)
     case postInsert(latencyMs: Int?, hasRawVariant: Bool, showingRaw: Bool)
     case error(message: String)
@@ -9,12 +33,13 @@ public enum ViskTopBarMode: Equatable, Sendable {
 
 @MainActor
 public protocol ViskTopBarDelegate: AnyObject {
-    func topBarDidTapSuggestion(_ text: String)
+    func topBarDidTapSuggestion(_ suggestion: ViskSuggestion)
     func topBarDidTapCancelDictation()
     func topBarDidTapFinishDictation()
     func topBarDidTapToggleRaw()
     func topBarDidTapUndoDictation()
     func topBarDidTapDismissError()
+    func topBarDidTapMic()
 }
 
 /// 100% FLAT & BORDERLESS 50.0 pt Stock iOS 27.1 Predictive Bar:
@@ -27,14 +52,24 @@ public final class ViskTopBarView: UIView {
     public weak var delegate: ViskTopBarDelegate?
 
     private var theme: ViskKeyboardTheme
-    private var mode: ViskTopBarMode = .idle(predictions: ["Det", "Jeg", "Men"])
+    private var mode: ViskTopBarMode = .idle(predictions: [])
 
     // Idle & Post-Insert flat 3-column predictive bar
     private let flatSlotsContainer = UIView()
-    private let slotButtons: [UIButton] = (0..<3).map { _ in UIButton(type: .system) }
+    private let slotButtons: [UIButton] = (0..<3).map { _ in UIButton(type: .custom) }
+    private let slotHighlights: [CALayer] = (0..<3).map { _ in CALayer() }
     private let dividerLeft = CALayer()
     private let dividerRight = CALayer()
-    private var currentPredictions: [String] = []
+    private var currentPredictions: [ViskSuggestion] = []
+    /// Visk mic at the right end of the idle bar, for devices where iOS keeps the bottom-right corner for its own mic.
+    private let micButton = UIButton(type: .custom)
+    public var showsMicButton: Bool = false {
+        didSet {
+            guard oldValue != showsMicButton else { return }
+            refreshMicVisibility()
+            setNeedsLayout()
+        }
+    }
 
     // Active Dictation flat native strip (only visible while actively listening/processing!)
     private let listeningContainer = UIView()
@@ -72,13 +107,31 @@ public final class ViskTopBarView: UIView {
         flatSlotsContainer.layer.addSublayer(dividerRight)
 
         for (index, button) in slotButtons.enumerated() {
+            let highlight = slotHighlights[index]
+            highlight.cornerRadius = 9.0
+            highlight.cornerCurve = .continuous
+            highlight.isHidden = true
+            flatSlotsContainer.layer.insertSublayer(highlight, at: 0)
+
             button.tag = index
             button.backgroundColor = .clear
             button.titleLabel?.font = UIFont.systemFont(ofSize: 17.0, weight: .regular)
             button.titleLabel?.lineBreakMode = .byTruncatingTail
             button.addTarget(self, action: #selector(onTapSlot(_:)), for: .touchUpInside)
+            button.addTarget(self, action: #selector(onSlotTouchDown(_:)), for: [.touchDown, .touchDragEnter])
+            button.addTarget(self, action: #selector(onSlotTouchUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
             flatSlotsContainer.addSubview(button)
         }
+
+        let micConfig = UIImage.SymbolConfiguration(pointSize: 16.0, weight: .semibold)
+        micButton.setImage(UIImage(systemName: "mic.fill", withConfiguration: micConfig), for: .normal)
+        micButton.layer.cornerCurve = .continuous
+        micButton.accessibilityLabel = "Dictate with Visk"
+        micButton.isHidden = true
+        micButton.addTarget(self, action: #selector(onTapMic), for: .touchUpInside)
+        micButton.addTarget(self, action: #selector(onMicTouchDown), for: [.touchDown, .touchDragEnter])
+        micButton.addTarget(self, action: #selector(onMicTouchUp), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+        addSubview(micButton)
 
         // Active Dictation strip (flat & sleek right on the dock glass)
         listeningContainer.backgroundColor = .clear
@@ -140,6 +193,7 @@ public final class ViskTopBarView: UIView {
         for button in slotButtons {
             button.setTitleColor(theme.predictiveTextColor, for: .normal)
         }
+        refreshSlotHighlights()
 
         partialLabel.textColor = theme.primaryGlyphColor
         timerLabel.textColor = theme.isDark ? ViskKeyboardTheme.viskAmber : ViskKeyboardTheme.viskCoral
@@ -149,6 +203,8 @@ public final class ViskTopBarView: UIView {
         whisperBadgeLabel.textColor = whisperAccent
         whisperBadgeLabel.backgroundColor = whisperAccent.withAlphaComponent(theme.isDark ? 0.18 : 0.14)
         errorButton.setTitleColor(theme.isDark ? UIColor(red: 1.0, green: 0.48, blue: 0.45, alpha: 1.0) : .systemRed, for: .normal)
+        micButton.tintColor = theme.isDark ? ViskKeyboardTheme.viskAmber : ViskKeyboardTheme.viskCoral
+        micButton.backgroundColor = micFill(pressed: false)
         refreshModeContent()
     }
 
@@ -206,6 +262,7 @@ public final class ViskTopBarView: UIView {
                 self.waveformView.stopAnimating()
             }
             self.refreshModeContent()
+            self.refreshMicVisibility()
             self.setNeedsLayout()
             self.layoutIfNeeded()
         }
@@ -235,11 +292,17 @@ public final class ViskTopBarView: UIView {
         case .idle(let predictions):
             currentPredictions = predictions
             for i in 0..<3 {
-                let word = i < predictions.count ? predictions[i] : ""
-                slotButtons[i].setTitle(word, for: .normal)
-                slotButtons[i].setTitleColor(theme.predictiveTextColor, for: .normal)
+                let item: ViskSuggestion? = i < predictions.count ? predictions[i] : nil
+                let word = item?.text ?? ""
+                let title = (item?.kind == .verbatim && !word.isEmpty) ? "\u{201C}\(word)\u{201D}" : word
+                slotButtons[i].setTitle(title, for: .normal)
+                slotButtons[i].setTitleColor(
+                    item?.kind == .autocorrect ? theme.primaryGlyphColor : theme.predictiveTextColor,
+                    for: .normal
+                )
                 slotButtons[i].isEnabled = !word.isEmpty
             }
+            refreshSlotHighlights()
 
         case .listening(let partialText, let elapsedSeconds, let isProcessing, _):
             whisperBadgeLabel.isHidden = !whisperModeEnabled
@@ -255,6 +318,8 @@ public final class ViskTopBarView: UIView {
             timerLabel.text = String(format: "%d:%02d", mins, secs)
 
         case .postInsert(let latencyMs, let hasRawVariant, let showingRaw):
+            currentPredictions = []
+            refreshSlotHighlights()
             let msTitle = latencyMs.map { "✓ \($0) ms" } ?? "✓ Inserted"
             slotButtons[0].setTitle(msTitle, for: .normal)
             slotButtons[0].setTitleColor(theme.predictiveTextColor, for: .normal)
@@ -284,13 +349,20 @@ public final class ViskTopBarView: UIView {
         let h = bounds.height
         guard w > 40, h > 10 else { return }
 
-        flatSlotsContainer.frame = bounds
+        let micSide: CGFloat = 36.0
+        let micTrailing: CGFloat = (w >= 450) ? 14.0 : 10.0
+        let micReserved = micButton.isHidden ? 0 : micSide + micTrailing + 4.0
+        micButton.frame = CGRect(x: w - micTrailing - micSide, y: floor((h - micSide) * 0.5), width: micSide, height: micSide)
+        micButton.layer.cornerRadius = micSide * 0.5
+
+        flatSlotsContainer.frame = CGRect(x: 0, y: 0, width: w - micReserved, height: h)
         listeningContainer.frame = bounds
         errorButton.frame = bounds.insetBy(dx: 18, dy: 0)
 
         // Exact stock iOS 27.1 predictive bar divider positions: 34.2% & 65.6%, 1.0 x 24.0 pt centered vertically
-        let div1X = floor(w * 0.342)
-        let div2X = floor(w * 0.656)
+        let slotsW = w - micReserved
+        let div1X = floor(slotsW * 0.342)
+        let div2X = floor(slotsW * 0.656)
         let divH: CGFloat = 24.0
         let divY = floor((h - divH) * 0.5)
 
@@ -304,7 +376,13 @@ public final class ViskTopBarView: UIView {
         let padX: CGFloat = 12.0
         slotButtons[0].frame = CGRect(x: padX, y: 0, width: max(20, div1X - padX - 4), height: h)
         slotButtons[1].frame = CGRect(x: div1X + 4, y: 0, width: max(20, div2X - div1X - 8), height: h)
-        slotButtons[2].frame = CGRect(x: div2X + 4, y: 0, width: max(20, w - div2X - padX - 4), height: h)
+        slotButtons[2].frame = CGRect(x: div2X + 4, y: 0, width: max(20, slotsW - div2X - (micReserved > 0 ? 4 : padX) - 4), height: h)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, highlight) in slotHighlights.enumerated() {
+            highlight.frame = slotButtons[index].frame.insetBy(dx: 2, dy: 7)
+        }
+        CATransaction.commit()
 
         // Active Dictation flat strip layout (aligned cleanly with outer margins)
         let sidePad: CGFloat = (w >= 450) ? 20.0 : 14.0
@@ -353,13 +431,46 @@ public final class ViskTopBarView: UIView {
 
     // MARK: - Actions
 
+    /// Autocorrect slot gets a soft rounded fill (like the stock QuickType bar); a pressed slot gets the same fill.
+    private var pressedSlotIndex: Int?
+
+    private func refreshSlotHighlights() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, highlight) in slotHighlights.enumerated() {
+            let isAutocorrect = index < currentPredictions.count && currentPredictions[index].kind == .autocorrect
+            let isPressed = pressedSlotIndex == index
+            highlight.isHidden = !(isAutocorrect || isPressed)
+            if isPressed {
+                highlight.backgroundColor = (theme.isDark ? UIColor(white: 1.0, alpha: 0.22) : UIColor(white: 0.0, alpha: 0.10)).cgColor
+            } else {
+                highlight.backgroundColor = (theme.isDark ? UIColor(white: 1.0, alpha: 0.13) : UIColor(white: 1.0, alpha: 0.95)).cgColor
+            }
+        }
+        CATransaction.commit()
+    }
+
+    @objc private func onSlotTouchDown(_ sender: UIButton) {
+        guard sender.isEnabled else { return }
+        if case .idle = mode {
+            pressedSlotIndex = sender.tag
+            refreshSlotHighlights()
+        }
+    }
+
+    @objc private func onSlotTouchUp(_ sender: UIButton) {
+        guard pressedSlotIndex != nil else { return }
+        pressedSlotIndex = nil
+        refreshSlotHighlights()
+    }
+
     @objc private func onTapSlot(_ sender: UIButton) {
         switch mode {
         case .idle:
             guard sender.tag < currentPredictions.count else { return }
-            let word = currentPredictions[sender.tag]
-            if !word.isEmpty {
-                delegate?.topBarDidTapSuggestion(word)
+            let item = currentPredictions[sender.tag]
+            if !item.text.isEmpty {
+                delegate?.topBarDidTapSuggestion(item)
             }
         case .postInsert:
             if sender.tag == 1 {
@@ -371,6 +482,27 @@ public final class ViskTopBarView: UIView {
             break
         }
     }
+
+    private func micFill(pressed: Bool) -> UIColor {
+        if theme.isDark {
+            return UIColor(white: 1.0, alpha: pressed ? 0.24 : 0.12)
+        }
+        return UIColor(white: 0.0, alpha: pressed ? 0.12 : 0.06)
+    }
+
+    private func refreshMicVisibility() {
+        var isIdle = false
+        if case .idle = mode { isIdle = true }
+        let hidden = !(showsMicButton && isIdle)
+        if micButton.isHidden != hidden {
+            micButton.isHidden = hidden
+            setNeedsLayout()
+        }
+    }
+
+    @objc private func onTapMic() { delegate?.topBarDidTapMic() }
+    @objc private func onMicTouchDown() { micButton.backgroundColor = micFill(pressed: true) }
+    @objc private func onMicTouchUp() { micButton.backgroundColor = micFill(pressed: false) }
 
     @objc private func onTapCancel() { delegate?.topBarDidTapCancelDictation() }
     @objc private func onTapDone() { delegate?.topBarDidTapFinishDictation() }

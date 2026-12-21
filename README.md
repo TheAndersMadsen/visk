@@ -53,8 +53,9 @@ They also work in plain `transformers` and `whisper-cli`; each model card has th
     <td><b>Mac.</b> Hold <kbd>fn</kbd> anywhere, or double-tap for hands-free. Visk sees which app you're in
     and formats for it: backticks in an editor, a greeting and sign-off in Mail. The raw transcript is
     always one click away.</td>
-    <td><b>iPhone.</b> A keyboard with a mic key. Audio streams to a small <a href="server/">server</a>
-    you run at home, so the phone gets the same model.</td>
+    <td><b>iPhone.</b> A keyboard that types like the built-in one, with Danish and English suggestions
+    and a mic key. Audio streams to a small <a href="server/">server</a> you run at home, so the phone gets
+    the same model.</td>
   </tr>
 </table>
 
@@ -102,9 +103,11 @@ The models are trained on an NVIDIA DGX Spark. [`training/`](training/) has the 
 - GGML export,
 - the benchmark with blind adjudication.
 
-Round 3 is in training. It uses about 700 hours, including 260 hours of human-transcribed Danish and about
-320 hours of Danish podcasts labelled by our best ensemble. It ships if it beats the current Turbo on the
-untouched test half of the benchmark.
+Round 3 trained on about 700 hours, including 260 hours of human-transcribed Danish and about 320 hours of
+Danish podcasts labelled by our best ensemble. It was better on conversational Danish but worse on Danglish
+terms and read Danish, so Turbo v2 stays the published model. The numbers are in
+[`docs/RESULTS.md`](docs/RESULTS.md#round-3), next to what the server and phone changes did for the iPhone
+keyboard.
 
 ## Credits
 
@@ -115,6 +118,9 @@ untouched test half of the benchmark.
   partners), FT Speech, Nota and VoxPopuli; English from Common Voice and Earnings-22.
 - Hviske and Edda, used as teachers and as baselines.
 - [Dotspeak](https://github.com/ysrdevs/dotspeak), which inspired the interaction design.
+- [KeyboardKit](https://github.com/KeyboardKit/KeyboardKit) (MIT): the iPhone keyboard's timings, callouts
+  and accent sets follow its defaults. The emoji data comes from [EmojiKit](https://github.com/danielsaidi/EmojiKit) (MIT).
+  Licence text in [`app-ios/THIRD_PARTY_NOTICES.md`](app-ios/THIRD_PARTY_NOTICES.md).
 
 ## Licence
 

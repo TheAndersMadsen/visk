@@ -66,6 +66,8 @@ struct AppState {
     llm_hook: Option<LlmHook>,
     token: String,
     model_path: PathBuf,
+    /// Beam size for committed clauses and final transcripts (live previews stay greedy).
+    beam_size: i32,
     started_at: Instant,
 }
 
@@ -167,10 +169,20 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
-    let flash_attn: bool = std::env::var("VISK_FLASH_ATTN")
+    let flash_attn = env_flag("VISK_FLASH_ATTN", true);
+    // Uses the GPU backend whisper.cpp was built with (Vulkan on Linux); falls back to the CPU.
+    let use_gpu = env_flag("VISK_GPU", true);
+    // Beam search for final transcripts: 5 is clearly more accurate than greedy (1) on Danglish.
+    let beam_size: i32 = std::env::var("VISK_BEAM_SIZE")
         .ok()
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(true);
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(5)
+        .clamp(1, 8);
+    // `full` (default): final transcripts see the whole 30 s encoder window. `dynamic`: crop it to
+    // the clip length like the live previews do (faster on a CPU, less accurate).
+    let full_final_audio_ctx = !std::env::var("VISK_FINAL_AUDIO_CTX")
+        .map(|v| v.trim().eq_ignore_ascii_case("dynamic"))
+        .unwrap_or(false);
 
     let token = load_or_create_token(&token_path)?;
     let dictionary = Arc::new(Dictionary::load_or_default(&dict_path)?);
@@ -183,14 +195,19 @@ async fn main() -> Result<()> {
         dict_entries = dictionary.entries.len(),
         n_threads,
         flash_attn,
+        use_gpu,
+        full_final_audio_ctx,
+        beam_size,
         llm_enabled = llm_hook.is_some(),
         llm_url = llm_hook.as_ref().map(|h| h.url()).unwrap_or("disabled"),
-        "Starting visk-server (CPU only)"
+        "Starting visk-server"
     );
 
     let engine = Arc::new(WhisperEngine::new(WhisperEngineConfig {
         model_path: model_path.clone(),
         vad_model_path: vad_path.exists().then_some(vad_path),
+        use_gpu,
+        full_final_audio_ctx,
         flash_attn,
         n_threads,
         quiet_logs: true,
@@ -202,6 +219,7 @@ async fn main() -> Result<()> {
         llm_hook,
         token,
         model_path,
+        beam_size,
         started_at: Instant::now(),
     });
 
@@ -358,6 +376,13 @@ fn ensure_mode_0600(path: &Path) {
     }
 }
 
+fn env_flag(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(default)
+}
+
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     no_store_json(
         StatusCode::OK,
@@ -370,7 +395,9 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
             "ready": true,
             "whisper_mode_supported": true,
             "cpu_threads": state.engine.n_threads(),
-            "audio_ctx_dynamic": true,
+            "gpu": state.engine.uses_gpu(),
+            "beam_size": state.beam_size,
+            "audio_ctx_dynamic": !state.engine.full_final_audio_ctx(),
             "vad_loaded": state.engine.has_vad(),
             "dictionary_entries": state.dictionary.entries.len(),
             "llm_enabled": state.llm_hook.is_some(),
@@ -591,7 +618,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>) {
                                     pause_commit_ms: 1_050,
                                     max_uncommitted_secs: 18.0,
                                     min_tail_voiced_ms: 150,
-                                    beam_size: 1,
+                                    beam_size: state.beam_size,
                                     use_timestamps: true,
                                     language: forced_lang,
                                     initial_prompt,
@@ -944,7 +971,7 @@ async fn handle_audio_transcriptions(
             known_language: None,
             initial_prompt,
             use_timestamps: true,
-            beam_size: 1,
+            beam_size: state.beam_size,
             use_vad: true,
             whisper_mode: true,
             no_speech_thold: WHISPER_NO_SPEECH_THOLD,
@@ -963,7 +990,7 @@ async fn handle_audio_transcriptions(
             known_language: None,
             initial_prompt,
             use_timestamps: true,
-            beam_size: 1,
+            beam_size: state.beam_size,
             use_vad: audio_secs > 15.0,
             ..TranscriptionRequest::default()
         }

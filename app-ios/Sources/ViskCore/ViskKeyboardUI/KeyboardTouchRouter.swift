@@ -1,354 +1,526 @@
 import UIKit
 
+/// Which click/haptic a key press should play.
+public enum KeyFeedbackKind: Sendable {
+    case character
+    case space
+    case delete
+    case modifier
+}
+
 @MainActor
 public protocol KeyboardTouchRouterDelegate: AnyObject {
     func touchRouterKeyLayers() -> [ViskKeycapLayer]
     func touchRouterKeyAreaFrame() -> CGRect
-    func touchRouterDidActivateKey(_ layer: ViskKeycapLayer?)
+    func touchRouterIsKeyEnabled(_ spec: KeySpec) -> Bool
+
     func touchRouterDidShowPopout(for layer: ViskKeycapLayer)
     func touchRouterDidShowAccents(_ accents: [String], anchorLayer: ViskKeycapLayer)
     func touchRouterDidUpdateAccentSelection(at point: CGPoint) -> Bool
     func touchRouterSelectedAccent() -> String?
     func touchRouterDidHidePopout()
     func touchRouterDidSetTrackpadMode(_ active: Bool)
-    func touchRouterDidMoveCursor(byCharacterOffset offset: Int)
+
+    /// Shift acts on touch-down, like the stock keyboard.
+    func touchRouterDidPressShift()
+    /// `typedWhileHeld` is true when letters were typed while shift was held down.
+    func touchRouterDidReleaseShift(typedWhileHeld: Bool)
+    /// 123 / ABC / #+= switch the page on touch-down. Returns the page that was showing before.
+    func touchRouterDidPressModeSwitch(_ spec: KeySpec) -> KeyboardPage?
+    func touchRouterRevertPage(to page: KeyboardPage)
     func touchRouterDidCommitKey(_ spec: KeySpec, accentOverride: String?)
     func touchRouterDidTriggerBackspace(deleteWord: Bool)
-    func touchRouterDidRequestToggleLanguage()
-    func touchRouterPlayKeyClickAndHaptic(isModifier: Bool)
+    func touchRouterDidMoveCursor(by steps: Int)
+
+    func touchRouterPlayKeyFeedback(_ kind: KeyFeedbackKind)
     func touchRouterPlaySelectionTick()
-    func touchRouterPlayLightImpact()
+    func touchRouterPlayLongPressFeedback()
     func touchRouterShouldSuppressDictationHaptics() -> Bool
 }
 
-public extension KeyboardTouchRouterDelegate {
-    func touchRouterShouldSuppressDictationHaptics() -> Bool { false }
+/// A one-shot or repeating main-thread timer that can be cancelled without races.
+@MainActor
+final class MainThreadTimer {
+    private var timer: Timer?
+
+    func schedule(after interval: TimeInterval, repeats: Bool = false, _ block: @escaping @MainActor @Sendable () -> Void) {
+        cancel()
+        let t = Timer(timeInterval: interval, repeats: repeats) { _ in
+            MainActor.assumeIsolated { block() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    var isActive: Bool { timer != nil }
 }
 
+/// Multi-touch key router.
+///
+/// Behaviour follows the stock iPhone keyboard (timings cross-checked with KeyboardKit 9.9.2, MIT):
+/// - Characters, space and return commit on touch-up. A new touch commits a still-held character or space
+///   right away (rollover), so fast two-thumb typing never drops or reorders keys.
+/// - Shift and 123/ABC/#+= act on touch-down. Holding shift types capitals; sliding from 123 to a key and
+///   letting go types that key and goes back to letters.
+/// - Backspace deletes on touch-down, repeats after a short hold and switches to whole words after a longer one.
+/// - Long-press space (or drag along it) turns the keyboard into a trackpad.
+/// - Long-press a letter for accents.
 @MainActor
 public final class KeyboardTouchRouter {
     public weak var delegate: KeyboardTouchRouterDelegate?
 
-    private weak var activeTouch: UITouch?
-    private weak var activeKeyLayer: ViskKeycapLayer?
+    // Timings
+    private let accentDelay: TimeInterval = 0.40
+    private let trackpadDelay: TimeInterval = 0.45
+    private let trackpadDragActivation: CGFloat = 14.0
+    private let trackpadPointsPerCharacter: CGFloat = 8.5
+    private let backspaceRepeatDelay: TimeInterval = 0.45
+    private let backspaceCharacterInterval: TimeInterval = 0.085
+    private let backspaceWordAfter: TimeInterval = 1.9
+    private let backspaceWordInterval: TimeInterval = 0.17
 
-    private var accentTimer: Timer?
-    private var trackpadTimer: Timer?
-    private var globeLongPressTimer: Timer?
-    private var backspaceDelayTimer: Timer?
-    private var backspaceRepeatTimer: Timer?
-    private var backspaceHoldStart: CFAbsoluteTime = 0
+    @MainActor
+    private final class TrackedTouch {
+        let id: ObjectIdentifier
+        let startPoint: CGPoint
+        let originKind: KeyKind
+        var layer: ViskKeycapLayer?
+        var committed = false
+        var modeSlideOrigin: KeyboardPage?
+        var trackpad = false
+        var lastTrackpadX: CGFloat = 0
+        var trackpadRemainder: CGFloat = 0
+        let longPressTimer: MainThreadTimer
+        let repeatTimer: MainThreadTimer
+        var holdStart: CFTimeInterval = 0
+        var deletingWords = false
 
-    private var isInTrackpadMode = false
-    private var spaceDownPoint: CGPoint = .zero
-    private var spaceDownInBadgeCorner = false
-    private var spaceSwipeTriggeredLanguage = false
-    private var globeLongPressTriggered = false
-    private var lastTrackpadX: CGFloat = 0
-    private var trackpadAccumulatedDX: CGFloat = 0
-    private let trackpadStepPoints: CGFloat = 11.0
+        init(id: ObjectIdentifier, startPoint: CGPoint, layer: ViskKeycapLayer) {
+            self.id = id
+            self.startPoint = startPoint
+            self.layer = layer
+            self.originKind = layer.spec.kind
+            self.longPressTimer = MainThreadTimer()
+            self.repeatTimer = MainThreadTimer()
+        }
+
+        var spec: KeySpec? { layer?.spec }
+    }
+
+    private var tracked: [ObjectIdentifier: TrackedTouch] = [:]
+    private var order: [ObjectIdentifier] = []
+    private var popoutOwner: ObjectIdentifier?
+    private var accentOwner: ObjectIdentifier?
+    private var trackpadOwner: ObjectIdentifier?
+    private var typedWhileShiftHeld = false
+    private var typedWhileModeHeld = false
 
     public init() {}
 
-    public func cancelAll() {
-        invalidateTimers()
-        if isInTrackpadMode {
-            isInTrackpadMode = false
-            delegate?.touchRouterDidSetTrackpadMode(false)
-        }
-        activeKeyLayer?.isPressed = false
-        activeKeyLayer = nil
-        activeTouch = nil
-        spaceSwipeTriggeredLanguage = false
-        globeLongPressTriggered = false
-        delegate?.touchRouterDidActivateKey(nil)
-        delegate?.touchRouterDidHidePopout()
+    /// True while a finger is resting on shift.
+    public var isShiftHeld: Bool {
+        tracked.values.contains { $0.originKind == .shift && !$0.committed }
     }
 
-    public func touchesBegan(_ touches: Set<UITouch>, in view: UIView) {
-        guard let touch = touches.first else { return }
-        let point = touch.location(in: view)
-        guard let delegate, delegate.touchRouterKeyAreaFrame().contains(point) else { return }
+    public var isTrackpadActive: Bool { trackpadOwner != nil }
 
-        // Multi-touch roll-over: commit previous character key immediately for fast two-thumb typing
-        if let prevTouch = activeTouch, prevTouch !== touch, let prevLayer = activeKeyLayer {
-            let prevSpec = prevLayer.spec
-            let accent = delegate.touchRouterSelectedAccent()
-            clearInteractionState(hidePopout: true)
-            if case .character = prevSpec.kind {
-                delegate.touchRouterDidCommitKey(prevSpec, accentOverride: accent)
-            }
+    public func cancelAll() {
+        for touch in tracked.values {
+            touch.longPressTimer.cancel()
+            touch.repeatTimer.cancel()
+            touch.layer?.isPressed = false
         }
+        let shiftWasHeld = isShiftHeld
+        tracked.removeAll()
+        order.removeAll()
+        if trackpadOwner != nil {
+            trackpadOwner = nil
+            delegate?.touchRouterDidSetTrackpadMode(false)
+        }
+        accentOwner = nil
+        popoutOwner = nil
+        delegate?.touchRouterDidHidePopout()
+        if shiftWasHeld {
+            delegate?.touchRouterDidReleaseShift(typedWhileHeld: typedWhileShiftHeld)
+        }
+        typedWhileShiftHeld = false
+        typedWhileModeHeld = false
+    }
 
-        guard let nearest = hitKeyLayer(for: point) else { return }
-        activeTouch = touch
-        activeKeyLayer = nearest
-        nearest.isPressed = true
-        delegate.touchRouterDidActivateKey(nearest)
+    // MARK: - Touch entry points
 
-        switch nearest.spec.kind {
-        case .character:
-            delegate.touchRouterPlayKeyClickAndHaptic(isModifier: false)
-            delegate.touchRouterDidShowPopout(for: nearest)
-            scheduleAccentTimerIfNeeded(for: nearest)
-
-        case .backspace:
-            delegate.touchRouterPlayKeyClickAndHaptic(isModifier: true)
-            delegate.touchRouterDidTriggerBackspace(deleteWord: false)
-            startBackspaceRepeat()
-
-        case .space:
-            delegate.touchRouterPlayKeyClickAndHaptic(isModifier: false)
-            spaceDownPoint = point
-            lastTrackpadX = point.x
-            trackpadAccumulatedDX = 0
-            spaceSwipeTriggeredLanguage = false
-            spaceDownInBadgeCorner = nearest.spaceBadgeHitRectInSuperlayer().contains(point)
-            scheduleTrackpadTimer()
-
-        case .globe:
-            delegate.touchRouterPlayKeyClickAndHaptic(isModifier: true)
-            globeLongPressTriggered = false
-            scheduleGlobeLongPressTimer()
-
-        case .dictationMic:
-            if !delegate.touchRouterShouldSuppressDictationHaptics() {
-                delegate.touchRouterPlayKeyClickAndHaptic(isModifier: true)
-            }
-
-        case .shift, .modeSwitch, .emojiSwitch, .primaryAction:
-            delegate.touchRouterPlayKeyClickAndHaptic(isModifier: true)
+    public func touchesBegan(_ touches: Set<UITouch>, in view: UIView) {
+        let sorted = touches.sorted { $0.timestamp < $1.timestamp }
+        for touch in sorted {
+            begin(touch, in: view)
         }
     }
 
     public func touchesMoved(_ touches: Set<UITouch>, in view: UIView) {
-        guard let touch = activeTouch, touches.contains(touch), let delegate else { return }
-        let point = touch.location(in: view)
+        for touch in touches {
+            guard let t = tracked[ObjectIdentifier(touch)] else { continue }
+            move(t, to: touch.location(in: view))
+        }
+    }
 
-        // 1. Spacebar Trackpad Cursor Movement
-        if isInTrackpadMode {
-            let dx = point.x - lastTrackpadX
-            lastTrackpadX = point.x
-            trackpadAccumulatedDX += dx
-            while abs(trackpadAccumulatedDX) >= trackpadStepPoints {
-                let step = trackpadAccumulatedDX > 0 ? 1 : -1
-                trackpadAccumulatedDX -= CGFloat(step) * trackpadStepPoints
-                delegate.touchRouterDidMoveCursor(byCharacterOffset: step)
-                delegate.touchRouterPlaySelectionTick()
+    public func touchesEnded(_ touches: Set<UITouch>, in view: UIView) {
+        let sorted = touches.sorted { $0.timestamp < $1.timestamp }
+        for touch in sorted {
+            guard let t = tracked[ObjectIdentifier(touch)] else { continue }
+            end(t, at: touch.location(in: view))
+        }
+    }
+
+    public func touchesCancelled(_ touches: Set<UITouch>, in view: UIView) {
+        for touch in touches {
+            guard let t = tracked[ObjectIdentifier(touch)] else { continue }
+            finish(t)
+            if t.originKind == .shift {
+                delegate?.touchRouterDidReleaseShift(typedWhileHeld: typedWhileShiftHeld)
+                typedWhileShiftHeld = false
             }
+        }
+    }
+
+    // MARK: - Begin
+
+    private func begin(_ touch: UITouch, in view: UIView) {
+        guard let delegate else { return }
+        let point = touch.location(in: view)
+        guard delegate.touchRouterKeyAreaFrame().contains(point) else { return }
+        // The trackpad owns the keyboard until it is released.
+        guard trackpadOwner == nil else { return }
+
+        rollOverHeldKeys()
+
+        guard let layer = hitKeyLayer(for: point) else { return }
+        guard delegate.touchRouterIsKeyEnabled(layer.spec) else { return }
+
+        let t = TrackedTouch(id: ObjectIdentifier(touch), startPoint: point, layer: layer)
+        tracked[t.id] = t
+        order.append(t.id)
+
+        switch layer.spec.kind {
+        case .character:
+            delegate.touchRouterPlayKeyFeedback(.character)
+            layer.isPressed = true
+            showPopout(for: t)
+
+        case .space:
+            delegate.touchRouterPlayKeyFeedback(.space)
+            layer.isPressed = true
+            t.lastTrackpadX = point.x
+            t.longPressTimer.schedule(after: trackpadDelay) { [weak self, weak t] in
+                guard let self, let t, self.tracked[t.id] != nil, !t.committed else { return }
+                self.enterTrackpad(t, atX: t.lastTrackpadX)
+            }
+
+        case .backspace:
+            delegate.touchRouterPlayKeyFeedback(.delete)
+            layer.isPressed = true
+            delegate.touchRouterDidTriggerBackspace(deleteWord: false)
+            startBackspaceRepeat(t)
+
+        case .shift:
+            delegate.touchRouterPlayKeyFeedback(.modifier)
+            typedWhileShiftHeld = false
+            delegate.touchRouterDidPressShift()
+            // Shift re-renders the keys; re-resolve so the pressed state lands on the new layer.
+            t.layer = hitKeyLayer(for: point)
+            t.layer?.isPressed = true
+
+        case .modeSwitch:
+            delegate.touchRouterPlayKeyFeedback(.modifier)
+            typedWhileModeHeld = false
+            t.modeSlideOrigin = delegate.touchRouterDidPressModeSwitch(layer.spec)
+            // The page changed under the finger: track the key that now sits there (ABC / 123).
+            t.layer = hitKeyLayer(for: point)
+            t.layer?.isPressed = true
+
+        case .dictationMic:
+            if !delegate.touchRouterShouldSuppressDictationHaptics() {
+                delegate.touchRouterPlayKeyFeedback(.modifier)
+            }
+            layer.isPressed = true
+
+        case .emojiSwitch, .primaryAction, .globe:
+            delegate.touchRouterPlayKeyFeedback(.modifier)
+            layer.isPressed = true
+        }
+    }
+
+    /// A new finger landed while others are still down. Commit held characters and spaces now so the
+    /// text comes out in the order it was typed, and stop a held backspace.
+    private func rollOverHeldKeys() {
+        for id in order {
+            guard let held = tracked[id], !held.committed, !held.trackpad else { continue }
+            guard let spec = held.spec else { continue }
+            switch spec.kind {
+            case .character, .space:
+                let accent = (accentOwner == held.id) ? delegate?.touchRouterSelectedAccent() : nil
+                held.committed = true
+                held.longPressTimer.cancel()
+                held.layer?.isPressed = false
+                if popoutOwner == held.id || accentOwner == held.id {
+                    hidePopout()
+                }
+                commit(spec, accent: accent, from: held)
+                if held.originKind == .shift {
+                    delegate?.touchRouterDidReleaseShift(typedWhileHeld: true)
+                    typedWhileShiftHeld = false
+                } else if let origin = held.modeSlideOrigin {
+                    delegate?.touchRouterRevertPage(to: origin)
+                }
+            case .backspace:
+                held.committed = true
+                held.repeatTimer.cancel()
+                held.layer?.isPressed = false
+            default:
+                break
+            }
+        }
+    }
+
+    // MARK: - Move
+
+    private func move(_ t: TrackedTouch, to point: CGPoint) {
+        guard let delegate, !t.committed else { return }
+
+        if t.trackpad {
+            moveTrackpad(t, toX: point.x)
             return
         }
 
-        // 2. Long-Press Accent Picker horizontal drag
-        if delegate.touchRouterSelectedAccent() != nil {
+        if accentOwner == t.id {
             if delegate.touchRouterDidUpdateAccentSelection(at: point) {
                 delegate.touchRouterPlaySelectionTick()
             }
             return
         }
 
-        // 3. Quick horizontal swipe across Spacebar switches DA <-> EN cleanly!
-        if activeKeyLayer?.spec.kind == .space {
-            let totalDX = abs(point.x - spaceDownPoint.x)
-            let totalDY = abs(point.y - spaceDownPoint.y)
-            if !spaceSwipeTriggeredLanguage && totalDX >= 30.0 && totalDY < 24.0 {
-                trackpadTimer?.invalidate()
-                trackpadTimer = nil
-                spaceSwipeTriggeredLanguage = true
-                delegate.touchRouterPlayLightImpact()
-                delegate.touchRouterDidRequestToggleLanguage()
-            }
-            return
-        }
+        guard let current = t.layer else { return }
 
-        // 4. Backspace & bare flank glyphs stay locked while holding
-        if let kind = activeKeyLayer?.spec.kind,
-           kind == .backspace || kind == .globe || kind == .dictationMic {
-            return
-        }
-
-        // 5. Slide-to-correct on character/modifier keys (excluding bare flanks)
-        guard let candidate = nearestKeycapOnly(to: point) else { return }
-        if candidate !== activeKeyLayer {
-            accentTimer?.invalidate()
-            accentTimer = nil
-            activeKeyLayer?.isPressed = false
-            activeKeyLayer = candidate
-            candidate.isPressed = true
-            delegate.touchRouterDidActivateKey(candidate)
-            if case .character = candidate.spec.kind {
-                delegate.touchRouterDidShowPopout(for: candidate)
-                scheduleAccentTimerIfNeeded(for: candidate)
-            } else {
-                delegate.touchRouterDidHidePopout()
-            }
-        }
-    }
-
-    public func touchesEnded(_ touches: Set<UITouch>, in view: UIView) {
-        guard let touch = activeTouch, touches.contains(touch), let delegate else { return }
-        let selectedAccent = delegate.touchRouterSelectedAccent()
-        let committedSpec = activeKeyLayer?.spec
-        let wasTrackpad = isInTrackpadMode
-        let didSpaceSwipe = spaceSwipeTriggeredLanguage
-        let wasBadgeTap = spaceDownInBadgeCorner
-        let didGlobeLongPress = globeLongPressTriggered
-        let endPoint = touch.location(in: view)
-
-        clearInteractionState(hidePopout: true)
-
-        if wasTrackpad || didSpaceSwipe || didGlobeLongPress {
-            return
-        }
-
-        guard let spec = committedSpec else { return }
-        switch spec.kind {
-        case .backspace:
-            break
+        switch t.originKind {
         case .space:
-            // Direct tap on the subtle bottom-right DA/EN badge toggles language effortlessly!
-            if wasBadgeTap && abs(endPoint.x - spaceDownPoint.x) < 12 && abs(endPoint.y - spaceDownPoint.y) < 12 {
-                delegate.touchRouterPlayLightImpact()
-                delegate.touchRouterDidRequestToggleLanguage()
-            } else {
-                delegate.touchRouterDidCommitKey(spec, accentOverride: nil)
+            // Dragging along the space bar starts the trackpad right away (no need to wait for the hold).
+            if abs(point.x - t.startPoint.x) >= trackpadDragActivation {
+                t.longPressTimer.cancel()
+                enterTrackpad(t, atX: point.x)
             }
+            return
+        case .backspace:
+            return
         default:
-            delegate.touchRouterDidCommitKey(spec, accentOverride: selectedAccent)
+            break
+        }
+
+        // Slide to correct: follow the finger to the nearest key.
+        guard let candidate = nearestKeycapOnly(to: point), candidate !== current else { return }
+        if candidate.spec.kind == .backspace { return }
+        current.isPressed = false
+        t.longPressTimer.cancel()
+        t.layer = candidate
+        candidate.isPressed = true
+        if case .character = candidate.spec.kind {
+            showPopout(for: t)
+        } else if popoutOwner == t.id {
+            hidePopout()
         }
     }
 
-    public func touchesCancelled(_ touches: Set<UITouch>, in view: UIView) {
-        guard let touch = activeTouch, touches.contains(touch) else { return }
-        cancelAll()
+    // MARK: - End
+
+    private func end(_ t: TrackedTouch, at point: CGPoint) {
+        let selectedAccent = (accentOwner == t.id) ? delegate?.touchRouterSelectedAccent() : nil
+        let wasTrackpad = t.trackpad
+        let spec = t.spec
+        finish(t)
+
+        if wasTrackpad || t.committed { return }
+
+        // Touch that started on shift
+        if t.originKind == .shift {
+            if let spec, case .character = spec.kind {
+                commit(spec, accent: selectedAccent, from: t)
+                delegate?.touchRouterDidReleaseShift(typedWhileHeld: true)
+            } else {
+                delegate?.touchRouterDidReleaseShift(typedWhileHeld: typedWhileShiftHeld)
+            }
+            typedWhileShiftHeld = false
+            return
+        }
+
+        // Touch that started on 123 / ABC / #+=
+        if let origin = t.modeSlideOrigin {
+            guard let spec else { return }
+            switch spec.kind {
+            case .modeSwitch:
+                // A plain tap keeps the new page; a hold while the other thumb typed goes back.
+                if typedWhileModeHeld {
+                    delegate?.touchRouterRevertPage(to: origin)
+                }
+            case .character, .space, .primaryAction:
+                commit(spec, accent: selectedAccent, from: t)
+                delegate?.touchRouterRevertPage(to: origin)
+            default:
+                break
+            }
+            typedWhileModeHeld = false
+            return
+        }
+
+        guard let spec else { return }
+        switch spec.kind {
+        case .backspace, .shift, .modeSwitch:
+            break
+        default:
+            commit(spec, accent: selectedAccent, from: t)
+        }
     }
 
-    // MARK: - Direct + Voronoi Nearest-Key Hit Testing
+    private func finish(_ t: TrackedTouch) {
+        t.longPressTimer.cancel()
+        t.repeatTimer.cancel()
+        t.layer?.isPressed = false
+        tracked[t.id] = nil
+        order.removeAll { $0 == t.id }
+        if trackpadOwner == t.id {
+            trackpadOwner = nil
+            delegate?.touchRouterDidSetTrackpadMode(false)
+        }
+        if popoutOwner == t.id || accentOwner == t.id {
+            hidePopout()
+        }
+    }
+
+    private func commit(_ spec: KeySpec, accent: String?, from t: TrackedTouch) {
+        guard let delegate else { return }
+        if case .character = spec.kind {
+            if t.originKind != .shift, isShiftHeld { typedWhileShiftHeld = true }
+            if t.modeSlideOrigin == nil, tracked.values.contains(where: { $0.modeSlideOrigin != nil && !$0.committed && $0.id != t.id }) {
+                typedWhileModeHeld = true
+            }
+        }
+        delegate.touchRouterDidCommitKey(spec, accentOverride: accent)
+    }
+
+    // MARK: - Popout & accents
+
+    private func showPopout(for t: TrackedTouch) {
+        guard let delegate, let layer = t.layer else { return }
+        if accentOwner != nil, accentOwner != t.id {
+            accentOwner = nil
+        }
+        popoutOwner = t.id
+        delegate.touchRouterDidShowPopout(for: layer)
+
+        t.longPressTimer.cancel()
+        guard layer.spec.accents.count > 1 else { return }
+        let keyID = layer.spec.id
+        t.longPressTimer.schedule(after: accentDelay) { [weak self, weak t] in
+            guard let self, let t, self.tracked[t.id] != nil, !t.committed,
+                  let current = t.layer, current.spec.id == keyID else { return }
+            self.popoutOwner = t.id
+            self.accentOwner = t.id
+            self.delegate?.touchRouterDidShowAccents(current.spec.accents, anchorLayer: current)
+            self.delegate?.touchRouterPlayLongPressFeedback()
+        }
+    }
+
+    private func hidePopout() {
+        popoutOwner = nil
+        accentOwner = nil
+        delegate?.touchRouterDidHidePopout()
+    }
+
+    // MARK: - Trackpad
+
+    private func enterTrackpad(_ t: TrackedTouch, atX x: CGFloat) {
+        guard trackpadOwner == nil else { return }
+        t.trackpad = true
+        t.lastTrackpadX = x
+        t.trackpadRemainder = 0
+        t.layer?.isPressed = false
+        trackpadOwner = t.id
+        if popoutOwner != nil { hidePopout() }
+        delegate?.touchRouterDidSetTrackpadMode(true)
+        delegate?.touchRouterPlayLongPressFeedback()
+    }
+
+    private func moveTrackpad(_ t: TrackedTouch, toX x: CGFloat) {
+        let dx = x - t.lastTrackpadX
+        t.lastTrackpadX = x
+        t.trackpadRemainder += dx
+        let steps = Int(t.trackpadRemainder / trackpadPointsPerCharacter)
+        guard steps != 0 else { return }
+        t.trackpadRemainder -= CGFloat(steps) * trackpadPointsPerCharacter
+        delegate?.touchRouterDidMoveCursor(by: steps)
+    }
+
+    // MARK: - Backspace
+
+    private func startBackspaceRepeat(_ t: TrackedTouch) {
+        t.holdStart = CACurrentMediaTime()
+        t.deletingWords = false
+        t.repeatTimer.schedule(after: backspaceRepeatDelay) { [weak self, weak t] in
+            guard let self, let t else { return }
+            self.scheduleBackspaceTick(t, interval: self.backspaceCharacterInterval)
+            self.backspaceTick(t)
+        }
+    }
+
+    private func scheduleBackspaceTick(_ t: TrackedTouch, interval: TimeInterval) {
+        t.repeatTimer.schedule(after: interval, repeats: true) { [weak self, weak t] in
+            guard let self, let t else { return }
+            self.backspaceTick(t)
+        }
+    }
+
+    private func backspaceTick(_ t: TrackedTouch) {
+        guard tracked[t.id] != nil, !t.committed, t.spec?.kind == .backspace else {
+            t.repeatTimer.cancel()
+            return
+        }
+        let heldFor = CACurrentMediaTime() - t.holdStart
+        if !t.deletingWords && heldFor >= backspaceWordAfter {
+            t.deletingWords = true
+            scheduleBackspaceTick(t, interval: backspaceWordInterval)
+        }
+        delegate?.touchRouterDidTriggerBackspace(deleteWord: t.deletingWords)
+        delegate?.touchRouterPlayKeyFeedback(.delete)
+    }
+
+    // MARK: - Hit testing
 
     private func hitKeyLayer(for point: CGPoint) -> ViskKeycapLayer? {
         guard let layers = delegate?.touchRouterKeyLayers(), !layers.isEmpty else { return nil }
-
-        // Direct hit first (covers bare flank Globe & Mic cleanly!)
-        for layer in layers {
-            if layer.frame.contains(point) {
-                return layer
-            }
+        for layer in layers where !layer.isHidden && layer.frame.contains(point) {
+            return layer
         }
-
-        // Voronoi nearest-keycap (excluding bare flanks so slight slips near 123/Return never accidentally trigger Globe/Mic)
+        // Gaps between keys go to the nearest keycap. Bare glyphs (globe, mic) only react to direct hits,
+        // so a sloppy tap near 123 or return never fires them.
         return nearestKeycapOnly(to: point)
     }
 
     private func nearestKeycapOnly(to point: CGPoint) -> ViskKeycapLayer? {
         guard let layers = delegate?.touchRouterKeyLayers(), !layers.isEmpty else { return nil }
-
-        var bestLayer: ViskKeycapLayer?
+        var best: ViskKeycapLayer?
         var bestDistSq: CGFloat = .greatestFiniteMagnitude
-
-        for layer in layers where !layer.spec.isBareGlyph {
+        for layer in layers where !layer.spec.isBareGlyph && !layer.isHidden {
             let r = layer.frame
-            let clampedX = max(r.minX, min(point.x, r.maxX))
-            let clampedY = max(r.minY, min(point.y, r.maxY))
-            let dx = point.x - clampedX
-            let dy = point.y - clampedY
-            let distSq = dx * dx + dy * dy
-            if distSq < bestDistSq {
-                bestDistSq = distSq
-                bestLayer = layer
+            let dx = point.x - max(r.minX, min(point.x, r.maxX))
+            let dy = point.y - max(r.minY, min(point.y, r.maxY))
+            let d = dx * dx + dy * dy
+            if d < bestDistSq {
+                bestDistSq = d
+                best = layer
             }
         }
-        return bestLayer
-    }
-
-    // MARK: - Timers
-
-    private func scheduleAccentTimerIfNeeded(for keyLayer: ViskKeycapLayer) {
-        accentTimer?.invalidate()
-        guard keyLayer.spec.accents.count > 1 else { return }
-        let targetKeyID = keyLayer.spec.id
-        accentTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let activeLayer = self.activeKeyLayer, activeLayer.spec.id == targetKeyID else { return }
-                self.delegate?.touchRouterDidShowAccents(activeLayer.spec.accents, anchorLayer: activeLayer)
-                self.delegate?.touchRouterPlayLightImpact()
-            }
-        }
-    }
-
-    private func scheduleTrackpadTimer() {
-        trackpadTimer?.invalidate()
-        trackpadTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.activeKeyLayer?.spec.kind == .space, !self.spaceSwipeTriggeredLanguage else { return }
-                self.isInTrackpadMode = true
-                self.trackpadAccumulatedDX = 0
-                self.delegate?.touchRouterDidSetTrackpadMode(true)
-                self.delegate?.touchRouterPlayLightImpact()
-            }
-        }
-    }
-
-    private func scheduleGlobeLongPressTimer() {
-        globeLongPressTimer?.invalidate()
-        globeLongPressTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.activeKeyLayer?.spec.kind == .globe else { return }
-                self.globeLongPressTriggered = true
-                self.delegate?.touchRouterPlayLightImpact()
-                self.delegate?.touchRouterDidRequestToggleLanguage()
-            }
-        }
-    }
-
-    private func startBackspaceRepeat() {
-        backspaceDelayTimer?.invalidate()
-        backspaceRepeatTimer?.invalidate()
-        backspaceHoldStart = CFAbsoluteTimeGetCurrent()
-
-        backspaceDelayTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.activeKeyLayer?.spec.kind == .backspace else { return }
-                self.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.09, repeats: true) { [weak self] _ in
-                    Task { @MainActor in
-                        guard let self, self.activeKeyLayer?.spec.kind == .backspace else { return }
-                        let heldFor = CFAbsoluteTimeGetCurrent() - self.backspaceHoldStart
-                        let deleteWord = heldFor >= 0.98
-                        self.delegate?.touchRouterDidTriggerBackspace(deleteWord: deleteWord)
-                        self.delegate?.touchRouterPlayKeyClickAndHaptic(isModifier: true)
-                    }
-                }
-            }
-        }
-    }
-
-    private func clearInteractionState(hidePopout: Bool) {
-        invalidateTimers()
-        if isInTrackpadMode {
-            isInTrackpadMode = false
-            delegate?.touchRouterDidSetTrackpadMode(false)
-        }
-        activeKeyLayer?.isPressed = false
-        activeKeyLayer = nil
-        activeTouch = nil
-        spaceSwipeTriggeredLanguage = false
-        spaceDownInBadgeCorner = false
-        globeLongPressTriggered = false
-        delegate?.touchRouterDidActivateKey(nil)
-        if hidePopout {
-            delegate?.touchRouterDidHidePopout()
-        }
-    }
-
-    private func invalidateTimers() {
-        accentTimer?.invalidate()
-        accentTimer = nil
-        trackpadTimer?.invalidate()
-        trackpadTimer = nil
-        globeLongPressTimer?.invalidate()
-        globeLongPressTimer = nil
-        backspaceDelayTimer?.invalidate()
-        backspaceDelayTimer = nil
-        backspaceRepeatTimer?.invalidate()
-        backspaceRepeatTimer = nil
+        return best
     }
 }

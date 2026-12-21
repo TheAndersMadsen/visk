@@ -7,15 +7,23 @@ public protocol ViskKeyboardViewDelegate: AnyObject {
     func keyboardViewDidDeleteBackward(deleteWord: Bool)
     func keyboardViewDidPressSpace()
     func keyboardViewDidPressPrimaryAction()
+    /// Globe tapped. Inside the extension the system input-mode switcher (`handleInputModeList`) does the
+    /// actual switching; this callback is for hosts without one, like the in-app studio.
     func keyboardViewDidPressGlobe()
-    func keyboardViewDidSwitchLanguage(_ language: KeyboardLanguage)
+    /// Move the cursor by whole characters (positive = forward).
     func keyboardViewDidMoveCursor(byCharacterOffset offset: Int)
     func keyboardViewDidRequestStartDictation()
     func keyboardViewDidRequestFinishDictation()
     func keyboardViewDidRequestCancelDictation()
     func keyboardViewDidRequestToggleRaw()
     func keyboardViewDidRequestUndoDictation()
-    func keyboardViewDidTapSuggestion(_ word: String)
+    func keyboardViewDidTapSuggestion(_ suggestion: ViskSuggestion)
+    /// Shift was changed by hand (tap, double tap or release after holding).
+    func keyboardViewDidChangeShiftManually()
+}
+
+public extension ViskKeyboardViewDelegate {
+    func keyboardViewDidChangeShiftManually() {}
 }
 
 /// 100% Pure UIKit + CALayer Stock iOS 27.1 Liquid Glass Keyboard View (ZERO SwiftUI inside!)
@@ -26,7 +34,9 @@ public protocol ViskKeyboardViewDelegate: AnyObject {
 /// - Unfolded Landscape (`951x669` / `800 pt` ext, `IMG_0119`): 12.5 pt radius, 6-keycap flush Row 4 `[123][🌐][😀][Space][🎙][↩]`!
 /// - `showsOwnGlassBackdrop = false` in `UIInputViewController` eliminates double-glass seam so iOS 27's native
 ///   Liquid Glass sheet refracts the wallpaper seamlessly edge-to-edge!
-public final class ViskKeyboardView: UIView {
+public final class ViskKeyboardView: UIView, UIInputViewAudioFeedback {
+    public var enableInputClicksWhenVisible: Bool { true }
+
     /// Default fallback extension height (dynamically overridden via `ViskKeyboardMetrics.resolve(...)`)
     public static let preferredExtensionHeight: CGFloat = 256.0
     /// Folded Portrait full dock height (dynamically overridden via `ViskKeyboardMetrics.resolve(...)`)
@@ -59,6 +69,51 @@ public final class ViskKeyboardView: UIView {
             if oldValue != returnKeyType { rebuildKeys() }
         }
     }
+    /// Field type from the text proxy. Adds `@` `.` `/` `.com` `#` next to space like the stock layouts.
+    public var keyboardType: UIKeyboardType = .default {
+        didSet {
+            if oldValue != keyboardType { rebuildKeys() }
+        }
+    }
+    /// False when the system already shows its own keyboard switcher (`needsInputModeSwitchKey == false`).
+    public var showsGlobeKey: Bool = true {
+        didSet {
+            if oldValue != showsGlobeKey { rebuildKeys() }
+        }
+    }
+    /// False when the system draws its own mic in that corner. The Visk mic then sits at the end of the
+    /// suggestion bar instead (`showsTopBarMic`).
+    public var showsMicKey: Bool = true {
+        didSet {
+            if oldValue != showsMicKey { rebuildKeys() }
+        }
+    }
+    /// Visk mic button at the right end of the suggestion bar.
+    public var showsTopBarMic: Bool = false {
+        didSet {
+            if oldValue != showsTopBarMic { topBarView.showsMicButton = showsTopBarMic }
+        }
+    }
+    /// Width at each end of the bottom row that the system's own globe and mic sit on top of. On some
+    /// devices iOS draws them over the keyboard's bottom corners, so keys there could never be tapped.
+    public var systemControlInset: CGFloat = 0 {
+        didSet {
+            if abs(oldValue - systemControlInset) > 0.5 { setNeedsLayout() }
+        }
+    }
+    /// `enablesReturnKeyAutomatically` with an empty field greys out return, like stock.
+    public var isReturnKeyEnabled: Bool = true {
+        didSet {
+            guard oldValue != isReturnKeyEnabled else { return }
+            for layer in keyLayers where layer.spec.kind == .primaryAction {
+                layer.isDisabledLook = !isReturnKeyEnabled
+            }
+        }
+    }
+    /// Transparent control over the globe key. The extension attaches `handleInputModeList(from:with:)`.
+    public let globeControl = UIControl()
+    /// True while a finger rests on shift (auto-capitalisation must not fight it).
+    public var isShiftHeld: Bool { touchRouter.isShiftHeld }
     public var hapticsEnabled: Bool = true
     public var keyClicksEnabled: Bool = true
     public var whisperModeEnabled: Bool = false {
@@ -66,22 +121,23 @@ public final class ViskKeyboardView: UIView {
             topBarView.setWhisperMode(whisperModeEnabled)
         }
     }
-    public var suggestions: [String] = ["Det", "Jeg", "Men"] {
+    public var suggestions: [ViskSuggestion] = [] {
         didSet {
             if oldValue != suggestions { refreshIdleTopBarIfNeeded() }
         }
     }
     public var appearanceOverride: Bool? = nil {
-        didSet { updateTheme() }
+        didSet {
+            if oldValue != appearanceOverride { updateTheme() }
+        }
     }
 
     private var theme: ViskKeyboardTheme = .make(isDark: true)
-    private var currentTopBarMode: ViskTopBarMode = .idle(predictions: ["Det", "Jeg", "Men"])
+    private var currentTopBarMode: ViskTopBarMode = .idle(predictions: [])
     private var isDictationActive: Bool {
         if case .listening = currentTopBarMode { return true }
         return false
     }
-    private var lastShiftTapTime: CFAbsoluteTime = 0
 
     // Subviews & pure CALayer keycap tree (attached directly to `self` above `dockGlassView` so hiding `dockGlassView` never hides keys!)
     private let dockGlassView: UIVisualEffectView
@@ -91,11 +147,13 @@ public final class ViskKeyboardView: UIView {
     private var keyRows: [KeyRowSpec] = []
     private let popoutView: ViskPopoutView
 
-    // Touch routing & pre-warmed haptics
+    // Touch routing & pre-warmed haptics. One crisp light tap for every key, like the stock keyboard.
     private let touchRouter = KeyboardTouchRouter()
-    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
-    private let softImpact = UIImpactFeedbackGenerator(style: .soft)
-    private let selectionFeedback = UISelectionFeedbackGenerator()
+    private lazy var keyImpact = UIImpactFeedbackGenerator(style: .light, view: self)
+    private lazy var longPressImpact = UIImpactFeedbackGenerator(style: .medium, view: self)
+    private lazy var selectionFeedback = UISelectionFeedbackGenerator(view: self)
+    private var lastShiftDownTime: CFTimeInterval = 0
+    private var emojiPanel: ViskEmojiPanelView?
 
     private var keyAreaFrame: CGRect = .zero
 
@@ -156,6 +214,15 @@ public final class ViskKeyboardView: UIView {
         keysHostLayer.masksToBounds = false
         layer.addSublayer(keysHostLayer)
 
+        globeControl.backgroundColor = .clear
+        globeControl.isAccessibilityElement = true
+        globeControl.accessibilityLabel = "Next keyboard"
+        globeControl.accessibilityTraits = .keyboardKey
+        globeControl.addTarget(self, action: #selector(onGlobeDown), for: .touchDown)
+        globeControl.addTarget(self, action: #selector(onGlobeUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        globeControl.addTarget(self, action: #selector(onGlobeTap), for: .touchUpInside)
+        addSubview(globeControl)
+
         addSubview(popoutView)
 
         touchRouter.delegate = self
@@ -175,8 +242,8 @@ public final class ViskKeyboardView: UIView {
     }
 
     public func prepareHaptics() {
-        lightImpact.prepare()
-        softImpact.prepare()
+        keyImpact.prepare()
+        longPressImpact.prepare()
         selectionFeedback.prepare()
     }
 
@@ -188,14 +255,52 @@ public final class ViskKeyboardView: UIView {
     }
 
     public func setPage(_ newPage: KeyboardPage) {
+        guard newPage != page else { return }
         page = newPage
+        if newPage == .emoji {
+            touchRouter.cancelAll()
+            showEmojiPanel()
+        } else {
+            hideEmojiPanel()
+        }
         rebuildKeys()
+    }
+
+    private func showEmojiPanel() {
+        let panel: ViskEmojiPanelView
+        if let existing = emojiPanel {
+            panel = existing
+        } else {
+            panel = ViskEmojiPanelView(theme: theme)
+            panel.delegate = self
+            insertSubview(panel, belowSubview: popoutView)
+            emojiPanel = panel
+        }
+        panel.applyTheme(theme)
+        panel.reloadSections()
+        panel.isHidden = false
+        keysHostLayer.isHidden = true
+        globeControl.isHidden = true
+        popoutView.hideAll()
+        setNeedsLayout()
+    }
+
+    private func hideEmojiPanel() {
+        guard let panel = emojiPanel, !panel.isHidden else { return }
+        panel.isHidden = true
+        keysHostLayer.isHidden = false
     }
 
     public func setShiftState(_ newShift: ShiftState) {
         guard shiftState != newShift else { return }
         shiftState = newShift
         rebuildKeys()
+    }
+
+    /// Drop any finger state (keyboard hidden, field changed).
+    public func resetTouches() {
+        touchRouter.cancelAll()
+        popoutView.hideAll()
     }
 
     public func setTopBarMode(_ mode: ViskTopBarMode, animated: Bool = true) {
@@ -269,6 +374,7 @@ public final class ViskKeyboardView: UIView {
 
         topBarView.applyTheme(theme)
         popoutView.applyTheme(theme)
+        emojiPanel?.applyTheme(theme)
         rebuildKeys()
     }
 
@@ -298,6 +404,9 @@ public final class ViskKeyboardView: UIView {
             page: page,
             shiftState: shiftState,
             returnKeyType: returnKeyType,
+            keyboardType: keyboardType,
+            showsGlobe: showsGlobeKey,
+            showsMic: showsMicKey,
             row4Style: currentMetrics.row4Style
         )
 
@@ -337,6 +446,7 @@ public final class ViskKeyboardView: UIView {
                 isDictatingHighlight: dictating,
                 scale: scale
             )
+            keyLayers[index].isDisabledLook = (spec.kind == .primaryAction && !isReturnKeyEnabled)
         }
 
         setNeedsLayout()
@@ -469,10 +579,16 @@ public final class ViskKeyboardView: UIView {
                     layerIndex += 1
                 }
 
-            case .row4Stock(let hasEmojiKey, let r4Style):
+            case .row4Stock(let hasEmojiKey, let hasGlobe, let hasMic, let hasSpace, let centerKeyCount, let r4Style):
                 layoutRow4(
                     style: r4Style,
-                    hasEmojiKey: hasEmojiKey,
+                    row: Row4Shape(
+                        hasEmojiKey: hasEmojiKey,
+                        hasGlobe: hasGlobe,
+                        hasMic: hasMic,
+                        hasSpace: hasSpace,
+                        centerKeyCount: centerKeyCount
+                    ),
                     y: y,
                     w: w,
                     outerMargin: outerMargin,
@@ -487,11 +603,74 @@ public final class ViskKeyboardView: UIView {
         }
 
         CATransaction.commit()
+
+        // Globe overlay follows the globe key (bare glyph or keycap).
+        if let globeLayer = keyLayers.first(where: { $0.spec.kind == .globe }), page != .emoji {
+            globeControl.isHidden = false
+            globeControl.frame = globeLayer.frame.insetBy(dx: -4, dy: -4)
+        } else {
+            globeControl.isHidden = true
+        }
+
+        if let panel = emojiPanel, !panel.isHidden {
+            panel.frame = CGRect(x: 0, y: keysTop, width: w, height: h - keysTop)
+        }
+    }
+
+    private struct Row4Shape {
+        let hasEmojiKey: Bool
+        let hasGlobe: Bool
+        let hasMic: Bool
+        let hasSpace: Bool
+        let centerKeyCount: Int
+    }
+
+    private func place(_ layerIndex: inout Int, _ frame: CGRect) {
+        guard layerIndex < keyLayers.count else { return }
+        keyLayers[layerIndex].frame = frame
+        keyLayers[layerIndex].layoutSublayers()
+        layerIndex += 1
+    }
+
+    /// Lays out the space bar and any extra keys (`@` `.` `/` `.com` `#`) in `x ..< x + width`.
+    private func layoutCenterKeys(
+        row: Row4Shape,
+        x startX: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+        keyHeight: CGFloat,
+        hGap: CGFloat,
+        extraUnit: CGFloat,
+        layerIndex: inout Int
+    ) {
+        let count = max(1, row.centerKeyCount)
+        if row.hasSpace {
+            let extras = count - 1
+            var extraW = extraUnit
+            var spaceW = width - CGFloat(extras) * (extraW + hGap)
+            if spaceW < 64.0, extras > 0 {
+                extraW = max(30.0, (width - 64.0) / CGFloat(extras) - hGap)
+                spaceW = width - CGFloat(extras) * (extraW + hGap)
+            }
+            var x = startX
+            place(&layerIndex, CGRect(x: round(x * 3.0) / 3.0, y: y, width: spaceW, height: keyHeight))
+            x += spaceW + hGap
+            for _ in 0..<extras {
+                place(&layerIndex, CGRect(x: round(x * 3.0) / 3.0, y: y, width: extraW, height: keyHeight))
+                x += extraW + hGap
+            }
+        } else {
+            let keyW = (width - CGFloat(count - 1) * hGap) / CGFloat(count)
+            for i in 0..<count {
+                let x = startX + CGFloat(i) * (keyW + hGap)
+                place(&layerIndex, CGRect(x: round(x * 3.0) / 3.0, y: y, width: keyW, height: keyHeight))
+            }
+        }
     }
 
     private func layoutRow4(
         style: ViskKeyboardMetrics.Row4Style,
-        hasEmojiKey: Bool,
+        row: Row4Shape,
         y: CGFloat,
         w: CGFloat,
         outerMargin: CGFloat,
@@ -502,219 +681,122 @@ public final class ViskKeyboardView: UIView {
         bottomChinHeight: CGFloat,
         layerIndex: inout Int
     ) {
+        // Keys never go under the system's own globe / mic when iOS draws them over our corners.
+        let systemLeft = row.hasGlobe ? 0 : systemControlInset
+        let systemRight = row.hasMic ? 0 : systemControlInset
+
         switch style {
         case .sixKeycapsFlush:
-            // Physical IMG_0119 Unfolded Landscape: ALL keycaps flush from outerMargin .. w - outerMargin!
-            // Letters (6 keycaps): [123 (63.7)] [🌐 (64.2)] [😀 (63.7)] [Space (374.7)] [🎙 (63.7)] [↩ (100.8)]
-            // 123/#+= (5 keycaps): [ABC (137.4)] [🌐 (64.2)] [Space (374.7)] [🎙 (63.7)] [↩ (100.8)]
+            // Unfolded landscape: every key is a flush keycap.
+            // [123] [globe?] [emoji] [space + extras] [mic?] [return]
+            let startX = max(outerMargin, systemLeft)
+            let endX = min(w - outerMargin, w - systemRight)
+            let rowW = endX - startX
             let smallW = round((gridWidth * 0.0816) * 3.0) / 3.0
             let globeW = round((gridWidth * 0.0822) * 3.0) / 3.0
             let returnW = round((gridWidth * 0.1291) * 3.0) / 3.0
-            let modeW = hasEmojiKey ? smallW : (smallW * 2.0 + hGap)
-            let gapCount: CGFloat = hasEmojiKey ? 5.0 : 4.0
-            let nonSpaceTotal = modeW + globeW + (hasEmojiKey ? smallW : 0.0) + smallW + returnW + gapCount * hGap
-            let spaceW = max(120.0, gridWidth - nonSpaceTotal)
+            let modeW = row.hasEmojiKey ? smallW : (smallW * 2.0 + hGap)
+            var used = modeW + hGap
+            if row.hasGlobe { used += globeW + hGap }
+            if row.hasEmojiKey { used += smallW + hGap }
+            if row.hasMic { used += smallW + hGap }
+            used += returnW
+            let centerW = max(120.0, rowW - used - hGap)
 
-            var x = outerMargin
-            // 123 / ABC
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: x, y: y, width: modeW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
-            }
+            var x = startX
+            place(&layerIndex, CGRect(x: x, y: y, width: modeW, height: keyHeight))
             x += modeW + hGap
-            // [🌐] keycap
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: x, y: y, width: globeW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            if row.hasGlobe {
+                place(&layerIndex, CGRect(x: x, y: y, width: globeW, height: keyHeight))
+                x += globeW + hGap
             }
-            x += globeW + hGap
-            // [😀] keycap (letters page only)
-            if hasEmojiKey, layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: x, y: y, width: smallW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            if row.hasEmojiKey {
+                place(&layerIndex, CGRect(x: x, y: y, width: smallW, height: keyHeight))
                 x += smallW + hGap
             }
-            // [Space (DA/EN)]
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: x, y: y, width: spaceW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            layoutCenterKeys(row: row, x: x, width: centerW, y: y, keyHeight: keyHeight, hGap: hGap, extraUnit: smallW, layerIndex: &layerIndex)
+            x += centerW + hGap
+            if row.hasMic {
+                place(&layerIndex, CGRect(x: x, y: y, width: smallW, height: keyHeight))
+                x += smallW + hGap
             }
-            x += spaceW + hGap
-            // [🎙] Visk Dictation Mic keycap (immediately left of Return!)
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: x, y: y, width: smallW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
-            }
-            x += smallW + hGap
-            // [↩] Return / Send (flush right edge)
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: x, y: y, width: max(44.0, (w - outerMargin) - x), height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
-            }
+            place(&layerIndex, CGRect(x: x, y: y, width: max(44.0, endX - x), height: keyHeight))
 
         case .flushWithFlankingGlyphs:
-            // Folded Landscape (678x466): 4 keycaps flush with Rows 1-3; bare 🌐 & 🎙 centered in 80 pt outer flanks!
-            let innerStartX = outerMargin
-            let innerEndX = w - outerMargin
-            let innerWidth = innerEndX - innerStartX
-            let sideBlockW = round((enUnit * 2.0 + hGap) * 3.0) / 3.0
-            let spaceW = max(100.0, innerWidth - sideBlockW * 2.0 - hGap * 2.0)
-
-            // Bare Globe (left outer flank)
-            if layerIndex < keyLayers.count {
-                let globeCenterX = outerMargin * 0.53
-                let hitW: CGFloat = 52.0
-                keyLayers[layerIndex].frame = CGRect(x: round((globeCenterX - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            // Folded landscape: core keys flush with rows 1-3; bare globe and mic in the outer flanks.
+            let innerStartX = max(outerMargin, systemLeft)
+            let innerEndX = min(w - outerMargin, w - systemRight)
+            let hitW: CGFloat = 52.0
+            if row.hasGlobe {
+                place(&layerIndex, CGRect(x: round((outerMargin * 0.53 - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight))
             }
-            layoutRow4CoreFourKeys(
-                hasEmojiKey: hasEmojiKey,
-                innerStartX: innerStartX,
-                innerEndX: innerEndX,
-                sideBlockW: sideBlockW,
-                spaceW: spaceW,
-                hGap: hGap,
-                y: y,
-                keyHeight: keyHeight,
-                layerIndex: &layerIndex
-            )
-            // Bare Mic (right outer flank)
-            if layerIndex < keyLayers.count {
-                let micCenterX = w - outerMargin * 0.53
-                let hitW: CGFloat = 52.0
-                keyLayers[layerIndex].frame = CGRect(x: round((micCenterX - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            layoutRow4CoreKeys(row: row, innerStartX: innerStartX, innerEndX: innerEndX, enUnit: enUnit, hGap: hGap, y: y, keyHeight: keyHeight, layerIndex: &layerIndex)
+            if row.hasMic {
+                place(&layerIndex, CGRect(x: round((w - outerMargin * 0.53 - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight))
             }
 
         case .insetWithBottomChinGlyphs:
-            // Unfolded Portrait (669x951): Row 4 inset ~14.5% each side above 80 pt bottom chin holding bare 🌐 & 🎙!
+            // Unfolded portrait: row 4 inset above a chin that holds the bare globe and mic.
             let row4Inset = round((w * 0.145) * 3.0) / 3.0
             let innerStartX = row4Inset
             let innerEndX = w - row4Inset
-            let innerWidth = innerEndX - innerStartX
-            let smallW = round((innerWidth * 0.156) * 3.0) / 3.0 // ~74.3 pt on 669 pt
-            let sideBlockW = smallW * 2.0 + hGap // ~157.7 pt
-            let spaceW = max(100.0, innerWidth - sideBlockW * 2.0 - hGap * 2.0) // ~141.3 pt
-
             let chinGlyphY = y + keyHeight + max(10.0, min(28.0, (bottomChinHeight - 40.0) * 0.55))
             let chinGlyphH: CGFloat = 40.0
             let hitW: CGFloat = 52.0
-
-            // Bare Globe in bottom chin (x = 14% W)
-            if layerIndex < keyLayers.count {
-                let gx = round((w * 0.14 - hitW * 0.5) * 3.0) / 3.0
-                keyLayers[layerIndex].frame = CGRect(x: gx, y: chinGlyphY, width: hitW, height: chinGlyphH)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            if row.hasGlobe {
+                place(&layerIndex, CGRect(x: round((w * 0.14 - hitW * 0.5) * 3.0) / 3.0, y: chinGlyphY, width: hitW, height: chinGlyphH))
             }
-            layoutRow4CoreFourKeys(
-                hasEmojiKey: hasEmojiKey,
-                innerStartX: innerStartX,
-                innerEndX: innerEndX,
-                sideBlockW: sideBlockW,
-                spaceW: spaceW,
-                hGap: hGap,
-                y: y,
-                keyHeight: keyHeight,
-                layerIndex: &layerIndex
-            )
-            // Bare Mic in bottom chin (x = 86% W)
-            if layerIndex < keyLayers.count {
-                let mx = round((w * 0.86 - hitW * 0.5) * 3.0) / 3.0
-                keyLayers[layerIndex].frame = CGRect(x: mx, y: chinGlyphY, width: hitW, height: chinGlyphH)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+            let innerWidth = innerEndX - innerStartX
+            let smallW = round((innerWidth * 0.156) * 3.0) / 3.0
+            layoutRow4CoreKeys(row: row, innerStartX: innerStartX, innerEndX: innerEndX, enUnit: smallW, hGap: hGap, y: y, keyHeight: keyHeight, layerIndex: &layerIndex)
+            if row.hasMic {
+                place(&layerIndex, CGRect(x: round((w * 0.86 - hitW * 0.5) * 3.0) / 3.0, y: chinGlyphY, width: hitW, height: chinGlyphH))
             }
 
         case .insetWithFlankingGlyphs(let flankW):
-            // Folded Portrait (466 pt), Split View (475 pt), Standard iPhone (375-430 pt)
-            let innerStartX = outerMargin + flankW
-            let innerEndX = w - outerMargin - flankW
-            let innerWidth = innerEndX - innerStartX
-            let sideBlockW = round((enUnit * 2.0 + hGap) * 3.0) / 3.0
-            let spaceW = max(90.0, innerWidth - sideBlockW * 2.0 - hGap * 2.0)
-
-            if layerIndex < keyLayers.count {
+            // Folded portrait, split view and regular iPhones. Flanks only exist for glyphs we draw ourselves;
+            // without them the core keys line up with the letter rows.
+            let innerStartX = row.hasGlobe ? outerMargin + flankW : max(outerMargin, systemLeft)
+            let innerEndX = row.hasMic ? w - outerMargin - flankW : min(w - outerMargin, w - systemRight)
+            let hitW: CGFloat = 44.0
+            if row.hasGlobe {
                 let globeCenterX = (w >= 450.0) ? 37.8 : ((outerMargin + flankW) * 0.54)
-                let hitW: CGFloat = 44.0
-                keyLayers[layerIndex].frame = CGRect(x: round((globeCenterX - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+                place(&layerIndex, CGRect(x: round((globeCenterX - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight))
             }
-            layoutRow4CoreFourKeys(
-                hasEmojiKey: hasEmojiKey,
-                innerStartX: innerStartX,
-                innerEndX: innerEndX,
-                sideBlockW: sideBlockW,
-                spaceW: spaceW,
-                hGap: hGap,
-                y: y,
-                keyHeight: keyHeight,
-                layerIndex: &layerIndex
-            )
-            if layerIndex < keyLayers.count {
+            layoutRow4CoreKeys(row: row, innerStartX: innerStartX, innerEndX: innerEndX, enUnit: enUnit, hGap: hGap, y: y, keyHeight: keyHeight, layerIndex: &layerIndex)
+            if row.hasMic {
                 let micCenterX = (w >= 450.0) ? (w - 38.3) : (w - (outerMargin + flankW) * 0.54)
-                let hitW: CGFloat = 44.0
-                keyLayers[layerIndex].frame = CGRect(x: round((micCenterX - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
+                place(&layerIndex, CGRect(x: round((micCenterX - hitW * 0.5) * 3.0) / 3.0, y: y, width: hitW, height: keyHeight))
             }
         }
     }
 
-    private func layoutRow4CoreFourKeys(
-        hasEmojiKey: Bool,
+    /// [123] [emoji?] | space + extras | [return]
+    private func layoutRow4CoreKeys(
+        row: Row4Shape,
         innerStartX: CGFloat,
         innerEndX: CGFloat,
-        sideBlockW: CGFloat,
-        spaceW: CGFloat,
+        enUnit: CGFloat,
         hGap: CGFloat,
         y: CGFloat,
         keyHeight: CGFloat,
         layerIndex: inout Int
     ) {
-        if hasEmojiKey {
+        let sideBlockW = round((enUnit * 2.0 + hGap) * 3.0) / 3.0
+        if row.hasEmojiKey {
             let smallW = round(((sideBlockW - hGap) * 0.5) * 3.0) / 3.0
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: innerStartX, y: y, width: smallW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
-            }
-            if layerIndex < keyLayers.count {
-                let ex = round((innerStartX + smallW + hGap) * 3.0) / 3.0
-                keyLayers[layerIndex].frame = CGRect(x: ex, y: y, width: innerStartX + sideBlockW - ex, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
-            }
+            place(&layerIndex, CGRect(x: innerStartX, y: y, width: smallW, height: keyHeight))
+            let ex = round((innerStartX + smallW + hGap) * 3.0) / 3.0
+            place(&layerIndex, CGRect(x: ex, y: y, width: innerStartX + sideBlockW - ex, height: keyHeight))
         } else {
-            if layerIndex < keyLayers.count {
-                keyLayers[layerIndex].frame = CGRect(x: innerStartX, y: y, width: sideBlockW, height: keyHeight)
-                keyLayers[layerIndex].layoutSublayers()
-                layerIndex += 1
-            }
+            place(&layerIndex, CGRect(x: innerStartX, y: y, width: sideBlockW, height: keyHeight))
         }
 
-        let spaceX = round((innerStartX + sideBlockW + hGap) * 3.0) / 3.0
-        if layerIndex < keyLayers.count {
-            keyLayers[layerIndex].frame = CGRect(x: spaceX, y: y, width: spaceW, height: keyHeight)
-            keyLayers[layerIndex].layoutSublayers()
-            layerIndex += 1
-        }
-
-        let returnX = round((spaceX + spaceW + hGap) * 3.0) / 3.0
-        if layerIndex < keyLayers.count {
-            keyLayers[layerIndex].frame = CGRect(x: returnX, y: y, width: max(44.0, innerEndX - returnX), height: keyHeight)
-            keyLayers[layerIndex].layoutSublayers()
-            layerIndex += 1
-        }
+        let centerX = round((innerStartX + sideBlockW + hGap) * 3.0) / 3.0
+        let returnX = round((innerEndX - sideBlockW) * 3.0) / 3.0
+        let centerW = max(60.0, returnX - hGap - centerX)
+        layoutCenterKeys(row: row, x: centerX, width: centerW, y: y, keyHeight: keyHeight, hGap: hGap, extraUnit: enUnit, layerIndex: &layerIndex)
+        place(&layerIndex, CGRect(x: returnX, y: y, width: max(44.0, innerEndX - returnX), height: keyHeight))
     }
 
     // MARK: - Single-View Touch Forwarding
@@ -744,10 +826,15 @@ extension ViskKeyboardView: KeyboardTouchRouterDelegate {
     }
 
     public func touchRouterKeyAreaFrame() -> CGRect {
-        keyAreaFrame
+        page == .emoji ? .zero : keyAreaFrame
     }
 
-    public func touchRouterDidActivateKey(_ layer: ViskKeycapLayer?) {}
+    public func touchRouterIsKeyEnabled(_ spec: KeySpec) -> Bool {
+        if spec.kind == .primaryAction { return isReturnKeyEnabled }
+        // Globe touches belong to `globeControl` (system input-mode switcher).
+        if spec.kind == .globe { return false }
+        return true
+    }
 
     public func touchRouterDidShowPopout(for layer: ViskKeycapLayer) {
         popoutView.showPopout(for: layer.spec.displayLabel, keyFrame: layer.frame)
@@ -775,41 +862,62 @@ extension ViskKeyboardView: KeyboardTouchRouterDelegate {
         }
     }
 
-    public func touchRouterDidMoveCursor(byCharacterOffset offset: Int) {
-        delegate?.keyboardViewDidMoveCursor(byCharacterOffset: offset)
+    public func touchRouterDidMoveCursor(by steps: Int) {
+        delegate?.keyboardViewDidMoveCursor(byCharacterOffset: steps)
     }
 
-    public func touchRouterDidRequestToggleLanguage() {
-        let next = language.toggled
-        setLanguage(next)
-        delegate?.keyboardViewDidSwitchLanguage(next)
+    public func touchRouterDidPressShift() {
+        let now = CACurrentMediaTime()
+        let isDoubleTap = (now - lastShiftDownTime) < 0.4
+        lastShiftDownTime = now
+        if isDoubleTap && shiftState != .capsLock {
+            setShiftState(.capsLock)
+            lastShiftDownTime = 0
+        } else {
+            setShiftState(shiftState == .lower ? .upper : .lower)
+        }
+        layoutIfNeeded()
+        delegate?.keyboardViewDidChangeShiftManually()
+    }
+
+    public func touchRouterDidReleaseShift(typedWhileHeld: Bool) {
+        if typedWhileHeld && shiftState == .upper {
+            setShiftState(.lower)
+            delegate?.keyboardViewDidChangeShiftManually()
+        }
+    }
+
+    public func touchRouterDidPressModeSwitch(_ spec: KeySpec) -> KeyboardPage? {
+        guard case .modeSwitch(let target, _) = spec.kind else { return nil }
+        let origin = page
+        setPage(target)
+        layoutIfNeeded()
+        return origin
+    }
+
+    public func touchRouterRevertPage(to page: KeyboardPage) {
+        guard self.page != page else { return }
+        setPage(page)
+        layoutIfNeeded()
     }
 
     public func touchRouterDidCommitKey(_ spec: KeySpec, accentOverride: String?) {
         switch spec.kind {
         case .character(let defaultChar):
             let text = accentOverride ?? defaultChar
+            // One-shot shift drops back to lowercase before the text goes in, so auto-capitalisation
+            // (run by the delegate right after inserting) gets the final say.
+            if shiftState == .upper && !touchRouter.isShiftHeld {
+                setShiftState(.lower)
+            }
             delegate?.keyboardViewDidInsertText(text)
-            if shiftState == .upper {
-                setShiftState(.lower)
+            // Stock behaviour: an apostrophe from the 123 page goes straight back to letters.
+            if (page == .numbers || page == .symbols), "'’‘`".contains(text) {
+                setPage(.letters)
             }
 
-        case .shift:
-            let now = CFAbsoluteTimeGetCurrent()
-            if shiftState == .capsLock {
-                setShiftState(.lower)
-            } else if shiftState == .upper && (now - lastShiftTapTime) < 0.35 {
-                setShiftState(.capsLock)
-            } else {
-                setShiftState(shiftState == .lower ? .upper : .lower)
-            }
-            lastShiftTapTime = now
-
-        case .backspace:
+        case .shift, .backspace, .modeSwitch:
             break
-
-        case .modeSwitch(let targetPage, _):
-            setPage(targetPage)
 
         case .emojiSwitch:
             setPage(page == .emoji ? .letters : .emoji)
@@ -821,10 +929,11 @@ extension ViskKeyboardView: KeyboardTouchRouterDelegate {
             delegate?.keyboardViewDidRequestStartDictation()
 
         case .space:
-            delegate?.keyboardViewDidPressSpace()
-            if page != .letters {
+            // Space on 123 / #+= goes back to letters (stock), before auto-capitalisation runs.
+            if page == .numbers || page == .symbols {
                 setPage(.letters)
             }
+            delegate?.keyboardViewDidPressSpace()
 
         case .primaryAction:
             delegate?.keyboardViewDidPressPrimaryAction()
@@ -835,18 +944,13 @@ extension ViskKeyboardView: KeyboardTouchRouterDelegate {
         delegate?.keyboardViewDidDeleteBackward(deleteWord: deleteWord)
     }
 
-    public func touchRouterPlayKeyClickAndHaptic(isModifier: Bool) {
+    public func touchRouterPlayKeyFeedback(_ kind: KeyFeedbackKind) {
         if keyClicksEnabled {
             UIDevice.current.playInputClick()
         }
         if hapticsEnabled {
-            if isModifier {
-                lightImpact.impactOccurred(intensity: 0.72)
-                lightImpact.prepare()
-            } else {
-                softImpact.impactOccurred(intensity: 0.58)
-                softImpact.prepare()
-            }
+            keyImpact.impactOccurred(intensity: 0.8)
+            keyImpact.prepare()
         }
     }
 
@@ -857,51 +961,91 @@ extension ViskKeyboardView: KeyboardTouchRouterDelegate {
         }
     }
 
-    public func touchRouterPlayLightImpact() {
+    public func touchRouterPlayLongPressFeedback() {
         if hapticsEnabled {
-            lightImpact.impactOccurred(intensity: 0.85)
-            lightImpact.prepare()
+            longPressImpact.impactOccurred(intensity: 0.7)
+            longPressImpact.prepare()
         }
     }
 
     public func touchRouterShouldSuppressDictationHaptics() -> Bool {
         whisperModeEnabled
     }
+
+    // MARK: Globe
+
+    @objc private func onGlobeDown() {
+        keyLayers.first { $0.spec.kind == .globe }?.isPressed = true
+        touchRouterPlayKeyFeedback(.modifier)
+    }
+
+    @objc private func onGlobeUp() {
+        keyLayers.first { $0.spec.kind == .globe }?.isPressed = false
+    }
+
+    @objc private func onGlobeTap() {
+        delegate?.keyboardViewDidPressGlobe()
+    }
+}
+
+// MARK: - ViskEmojiPanelDelegate
+
+extension ViskKeyboardView: ViskEmojiPanelDelegate {
+    public func emojiPanelDidSelect(_ emoji: String) {
+        delegate?.keyboardViewDidInsertText(emoji)
+    }
+
+    public func emojiPanelDidTapAlphabet() {
+        setPage(.letters)
+    }
+
+    public func emojiPanelDidTriggerBackspace(deleteWord: Bool) {
+        delegate?.keyboardViewDidDeleteBackward(deleteWord: deleteWord)
+    }
+
+    public func emojiPanelPlayFeedback(_ kind: KeyFeedbackKind) {
+        touchRouterPlayKeyFeedback(kind)
+    }
 }
 
 // MARK: - ViskTopBarDelegate
 
 extension ViskKeyboardView: ViskTopBarDelegate {
-    public func topBarDidTapSuggestion(_ text: String) {
-        touchRouterPlayKeyClickAndHaptic(isModifier: false)
-        delegate?.keyboardViewDidTapSuggestion(text)
+    public func topBarDidTapSuggestion(_ suggestion: ViskSuggestion) {
+        touchRouterPlayKeyFeedback(.character)
+        delegate?.keyboardViewDidTapSuggestion(suggestion)
     }
 
     public func topBarDidTapCancelDictation() {
         if !whisperModeEnabled {
-            touchRouterPlayKeyClickAndHaptic(isModifier: true)
+            touchRouterPlayKeyFeedback(.modifier)
         }
         delegate?.keyboardViewDidRequestCancelDictation()
     }
 
     public func topBarDidTapFinishDictation() {
         if !whisperModeEnabled {
-            touchRouterPlayLightImpact()
+            touchRouterPlayLongPressFeedback()
         }
         delegate?.keyboardViewDidRequestFinishDictation()
     }
 
     public func topBarDidTapToggleRaw() {
-        touchRouterPlayKeyClickAndHaptic(isModifier: true)
+        touchRouterPlayKeyFeedback(.modifier)
         delegate?.keyboardViewDidRequestToggleRaw()
     }
 
     public func topBarDidTapUndoDictation() {
-        touchRouterPlayKeyClickAndHaptic(isModifier: true)
+        touchRouterPlayKeyFeedback(.modifier)
         delegate?.keyboardViewDidRequestUndoDictation()
     }
 
     public func topBarDidTapDismissError() {
         setTopBarMode(.idle(predictions: suggestions))
+    }
+
+    public func topBarDidTapMic() {
+        touchRouterPlayKeyFeedback(.modifier)
+        delegate?.keyboardViewDidRequestStartDictation()
     }
 }

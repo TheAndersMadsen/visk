@@ -46,10 +46,12 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=ggml-base");
     println!("cargo:rustc-link-lib=dylib=ggml-cpu");
 
-    // Link ggml-blas only if the selected CPU build enabled OpenBLAS.
-    if lib_bin.join("libggml-blas.so").exists()
-        || lib_ggml.join("ggml-blas").join("libggml-blas.so").exists()
-    {
-        println!("cargo:rustc-link-lib=dylib=ggml-blas");
+    // Optional backends: link them when the selected whisper.cpp build has them
+    // (OpenBLAS for the CPU, Vulkan for the GPU).
+    for backend in ["ggml-blas", "ggml-vulkan"] {
+        let file = format!("lib{backend}.so");
+        if lib_bin.join(&file).exists() || lib_ggml.join(backend).join(&file).exists() {
+            println!("cargo:rustc-link-lib=dylib={backend}");
+        }
     }
 }

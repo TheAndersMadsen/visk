@@ -78,9 +78,14 @@ whisper-cli -m ggml-visk-danglish-turbo-q8_0.bin -l da -f meeting.wav
 
 **Tips**
 - Keep the language set to `da` for mixed speech; English words still come out in English.
-- An initial prompt with names and jargon helps (`--prompt "Kubernetes, Mette Frederiksen, Claude Code"`).
-  Visk sends terms from the app you are typing in this way.
-- Visk decodes this model greedily (beam 1). Beam 5 is slightly more accurate.
+- `whisper-cli`'s defaults, beam 5 and the full 30-second audio window, are the right ones. If you embed
+  whisper.cpp, don't shrink `audio_ctx` to fit short clips: on our iPhone server that raised the error rate
+  on conversational Danish from 6.6% to 10.3%. Greedy decoding is faster but less accurate (3.28% against
+  2.75% on the podcast benchmark).
+- A prompt helps with words you expect in that recording, such as the names in a meeting
+  (`--prompt "Mette Frederiksen, Claude Code"`). A fixed list of general tech terms did nothing for Danish
+  in our tests and made accented English worse. Visk's iPhone server prompts with the last words already
+  in the text field.
 
 ## Training
 
@@ -100,8 +105,10 @@ manifests were audited for clip, speaker and text overlap with every evaluation 
 
 ## Versions
 
-This is Round 2. Round 3 (about 700 hours) is in training and replaces it here only if it scores better on
-the untouched test half of the benchmark. Earlier versions stay available as tagged revisions.
+This is Round 2 with whisper mode. Round 3 (about 700 hours) was trained in December 2026 and is not
+published: it was better on conversational Danish but worse on Danglish terms, read Danish and whispered
+speech ([numbers](https://github.com/TheAndersMadsen/visk/blob/main/docs/RESULTS.md#round-3)). Earlier
+versions stay available as tagged revisions.
 
 ## Limitations
 
