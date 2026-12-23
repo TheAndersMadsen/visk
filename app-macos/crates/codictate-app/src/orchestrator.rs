@@ -45,8 +45,8 @@ use codictate_formatter::{
     FormatRequest, FormatterClientConfig, ServerConfig, ServerStatus, WarmFormatter,
 };
 use codictate_macos::{
-    capture_screen_context, HotkeyEvent, InjectorConfig, ObserverConfig, PostPasteObserver,
-    RawScreenContext, SmartInjector,
+    capture_screen_context, HotkeyEvent, InjectionTarget, InjectorConfig, ObserverConfig,
+    PostPasteObserver, RawScreenContext, SmartInjector, TrackpadHaptics,
 };
 use crossbeam_channel::{bounded, RecvTimeoutError};
 use parking_lot::{Mutex, RwLock};
@@ -79,6 +79,7 @@ pub struct DictationOutcome {
 struct PreparedContext {
     screen_ctx: ScreenContext,
     target_pid: i32,
+    injection_target: Option<InjectionTarget>,
     initial_prompt: Option<String>,
     resolved_mode: Option<FormatMode>,
 }
@@ -196,6 +197,7 @@ pub struct DictationOrchestrator {
     injector: SmartInjector,
     observer: Arc<PostPasteObserver>,
     cue_player: CuePlayer,
+    haptics: TrackpadHaptics,
     airpods_hfp: Arc<AirpodsHighStereoController>,
     airpods_hfp_started: AtomicBool,
     ui: Arc<dyn UiBridge>,
@@ -247,6 +249,7 @@ impl DictationOrchestrator {
             paste_key_delay: Duration::from_millis(6),
             restore_delay: Duration::from_millis(200),
             extra_skip_direct_ax_prefixes: Vec::new(),
+            ..InjectorConfig::default()
         });
 
         let cue_style = if config.sound_effects_enabled {
@@ -279,6 +282,7 @@ impl DictationOrchestrator {
             injector,
             observer: Arc::new(PostPasteObserver::new(ObserverConfig::default())),
             cue_player,
+            haptics: TrackpadHaptics::new(true),
             airpods_hfp,
             airpods_hfp_started: AtomicBool::new(false),
             ui,
@@ -589,22 +593,29 @@ impl DictationOrchestrator {
         // acoustic speaker bleed enters `final_pcm`.
         let suppress_earcons = whisper_boost && is_builtin_speaker_output_active();
 
-        // 1. Immediate (< 5 ms): CoreAudio capture + RAII ducking + tactile cue + HUD.
+        // 1. Immediate (< 5 ms): CoreAudio capture + RAII ducking + tactile cue + haptics + HUD.
         let (level_tx, level_rx) = bounded::<AudioLevelFrame>(64);
         let duck_guard = AudioDuckGuard::engage(cfg.audio_ducking_level);
+        self.haptics.begin();
         if !suppress_earcons {
             self.cue_player.play(CueKind::Start);
         }
         let device_override =
             resolve_capture_device_override(cfg.prefer_builtin_mic_over_bluetooth);
-        let capture = AudioCapture::start_with_config(
+        let capture = match AudioCapture::start_with_config(
             CaptureConfig {
                 device_name: device_override,
                 whisper_mode: audio_whisper_mode,
             },
             Some(level_tx),
-        )
-        .map_err(|e| anyhow!("microphone capture start failed: {e}"))?;
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                self.haptics.reset();
+                return Err(anyhow!("microphone capture start failed: {e}"));
+            }
+        };
+        self.haptics.ready();
         self.ui.set_tray_status(TrayStatus::Recording);
         self.ui.set_hud_phase(HudPhase::Listening {
             hands_free,
@@ -646,9 +657,11 @@ impl DictationOrchestrator {
             let dict_arc = Arc::clone(&self.dictionary);
             let fmt_arc = Arc::clone(&self.formatter);
             let ui_clone = Arc::clone(&self.ui);
+            let injector_clone = self.injector.clone();
             thread::Builder::new()
                 .name("visk-phase-a".to_string())
                 .spawn(move || {
+                    let injection_target = injector_clone.capture_target();
                     let raw_ctx = if cfg_clone.local_screen_context {
                         capture_screen_context()
                     } else {
@@ -700,6 +713,7 @@ impl DictationOrchestrator {
                     *ctx_slot.lock() = Some(PreparedContext {
                         screen_ctx,
                         target_pid,
+                        injection_target,
                         initial_prompt,
                         resolved_mode: resolved_format_mode,
                     });
@@ -821,6 +835,9 @@ impl DictationOrchestrator {
             }
             if play_cue {
                 self.cue_player.play(CueKind::Cancel);
+                self.haptics.cancelled();
+            } else {
+                self.haptics.reset();
             }
             self.ui.set_hud_phase(HudPhase::Hidden);
             let (_, model_id, fmt_status) = self.engine_status();
@@ -847,6 +864,7 @@ impl DictationOrchestrator {
         // ever bleed into `final_pcm`!
         let final_pcm = session.capture.stop();
         drop(session._duck_guard);
+        self.haptics.finish();
         if !session.suppress_earcons {
             self.cue_player.play(CueKind::Stop);
         }
@@ -860,21 +878,24 @@ impl DictationOrchestrator {
         }
 
         let prepared = session.context_slot.lock().take();
-        let (screen_ctx, target_pid, initial_prompt, _resolved_mode) = match prepared {
-            Some(p) => (
-                p.screen_ctx,
-                Some(p.target_pid),
-                p.initial_prompt,
-                p.resolved_mode,
-            ),
-            None => (ScreenContext::default(), None, None, None),
-        };
+        let (screen_ctx, target_pid, injection_target, initial_prompt, _resolved_mode) =
+            match prepared {
+                Some(p) => (
+                    p.screen_ctx,
+                    Some(p.target_pid),
+                    p.injection_target,
+                    p.initial_prompt,
+                    p.resolved_mode,
+                ),
+                None => (ScreenContext::default(), None, None, None, None),
+            };
 
         let mut inc_guard = session.incremental_session.lock();
-        let outcome = self.process_pcm_utterance(
+        let outcome = self.process_pcm_utterance_with_target(
             &final_pcm,
             &screen_ctx,
             target_pid,
+            injection_target.as_ref(),
             initial_prompt.as_deref(),
             session.command_mode,
             Some(&mut inc_guard),
@@ -900,6 +921,32 @@ impl DictationOrchestrator {
         pcm_16k: &[f32],
         screen_ctx: &ScreenContext,
         target_pid: Option<i32>,
+        initial_prompt: Option<&str>,
+        command_mode: bool,
+        incremental: Option<&mut IncrementalAsrSession>,
+        inject: bool,
+        t_start: Instant,
+    ) -> Result<Option<DictationOutcome>> {
+        self.process_pcm_utterance_with_target(
+            pcm_16k,
+            screen_ctx,
+            target_pid,
+            None,
+            initial_prompt,
+            command_mode,
+            incremental,
+            inject,
+            t_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_pcm_utterance_with_target(
+        &self,
+        pcm_16k: &[f32],
+        screen_ctx: &ScreenContext,
+        target_pid: Option<i32>,
+        injection_target: Option<&InjectionTarget>,
         initial_prompt: Option<&str>,
         command_mode: bool,
         incremental: Option<&mut IncrementalAsrSession>,
@@ -1034,9 +1081,11 @@ impl DictationOrchestrator {
         let mut injected_pid = target_pid;
         if inject && !to_insert.is_empty() {
             let inj_res = if is_command_active {
-                self.injector.replace_selected_text(&to_insert)
+                self.injector
+                    .replace_selected_text_with_target(&to_insert, injection_target)
             } else {
-                self.injector.inject_text(&to_insert)
+                self.injector
+                    .inject_text_with_target(&to_insert, injection_target)
             };
             match inj_res {
                 Ok(res) => {

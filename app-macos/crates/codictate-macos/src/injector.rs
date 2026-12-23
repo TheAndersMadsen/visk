@@ -4,9 +4,15 @@
 //! 1. Optional direct Accessibility insertion (`AXUIElementSetAttributeValue(..., kAXSelectedTextAttribute, text)`)
 //!    for native macOS controls that support settable `AXSelectedText`.
 //! 2. Automatic fallback to a full multi-type `NSPasteboard` snapshot -> transient UTF-8 write ->
-//!    synthesized `Cmd+V` (`CGEventCreateKeyboardEvent` keycode `9` with `kCGEventFlagMaskCommand`) ->
-//!    `changeCount`-guarded background clipboard restore (~200ms) preserving text, HTML, PNG/TIFF images,
-//!    RTF, PDF, and file URLs.
+//!    synthesized `Cmd+V` -> `changeCount`-guarded background clipboard restore (~200ms) preserving
+//!    text, HTML, PNG/TIFF images, RTF, PDF, and file URLs.
+//!
+//! Safety guards (ported from Speechless's `AutoPaste.swift`):
+//! - Never pastes into `AXSecureTextField` or while `IsSecureEventInputEnabled()` is active.
+//! - Waits for held `Ctrl`/`Cmd`/`Alt`/`Shift` modifiers to release before touching the pasteboard.
+//! - Verifies target PID, `AXUIElement` identity (`CFEqual`), and selection range haven't changed.
+//! - Aborts cleanly if the user's clipboard `changeCount` changed while waiting.
+//! - Posts `Cmd+V` directly to the destination PID using a private `CGEventSource`.
 
 use std::time::Duration;
 
@@ -19,6 +25,9 @@ pub const KEYCODE_V: u16 = 9;
 
 /// Virtual keycode for Backspace / Delete (`kVK_Delete = 0x33`).
 pub const KEYCODE_DELETE: u16 = 0x33;
+
+/// `CGEventFlags` mask for modifier keys that would alter a synthesized `Cmd+V` paste.
+pub const HELD_MODIFIER_MASK: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000;
 
 /// Maximum total pasteboard bytes snapshotted to prevent OOM on gigantic clipboard payloads (64 MiB).
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
@@ -112,6 +121,42 @@ impl PasteboardSnapshot {
     }
 }
 
+/// Transient destination snapshot captured when dictation begins (no field text is retained).
+#[derive(Clone)]
+pub struct InjectionTarget {
+    pub pid: i32,
+    pub bundle_id: Option<String>,
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub selection: Option<(usize, usize)>,
+    #[cfg(target_os = "macos")]
+    pub(crate) element: Option<std::sync::Arc<crate::accessibility::ax::AxElement>>,
+}
+
+impl std::fmt::Debug for InjectionTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InjectionTarget")
+            .field("pid", &self.pid)
+            .field("bundle_id", &self.bundle_id)
+            .field("role", &self.role)
+            .field("subrole", &self.subrole)
+            .field("selection", &self.selection)
+            .finish()
+    }
+}
+
+impl PartialEq for InjectionTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.bundle_id == other.bundle_id
+            && self.role == other.role
+            && self.subrole == other.subrole
+            && self.selection == other.selection
+    }
+}
+
+impl Eq for InjectionTarget {}
+
 /// Configuration for [`SmartInjector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectorConfig {
@@ -124,6 +169,15 @@ pub struct InjectorConfig {
     pub restore_delay: Duration,
     /// Additional bundle ID prefixes (lowercase) that should bypass direct AX insertion.
     pub extra_skip_direct_ax_prefixes: Vec<String>,
+    /// Maximum time to wait for held modifier keys (`Ctrl`/`Cmd`/`Alt`/`Shift`) to release before
+    /// touching the clipboard or synthesizing `Cmd+V`.
+    pub max_modifier_wait: Duration,
+    /// Poll interval while waiting for held modifier keys to release.
+    pub modifier_poll_interval: Duration,
+    /// When `true`, refuses to paste into `AXSecureTextField` or while Secure Event Input is active.
+    pub block_secure_fields: bool,
+    /// When `true`, posts `Cmd+V` directly to the destination PID using a private `CGEventSource`.
+    pub post_to_target_pid: bool,
 }
 
 impl Default for InjectorConfig {
@@ -133,8 +187,53 @@ impl Default for InjectorConfig {
             paste_key_delay: Duration::from_millis(15),
             restore_delay: Duration::from_millis(200),
             extra_skip_direct_ax_prefixes: Vec::new(),
+            max_modifier_wait: Duration::from_millis(1250),
+            modifier_poll_interval: Duration::from_millis(25),
+            block_secure_fields: true,
+            post_to_target_pid: true,
         }
     }
+}
+
+/// Returns `true` when any modifier that would corrupt a synthesized `Cmd+V` is currently held.
+pub fn has_held_paste_modifiers(flags: u64) -> bool {
+    (flags & HELD_MODIFIER_MASK) != 0
+}
+
+/// Returns `true` when an Accessibility role/subrole identifies a password/secure text input.
+pub fn is_secure_field_role(role: Option<&str>, subrole: Option<&str>) -> bool {
+    matches!(role, Some("AXSecureTextField")) || matches!(subrole, Some("AXSecureTextField"))
+}
+
+/// Pure guard checking whether it is still safe to deliver text into the focused target.
+pub fn validate_target_guard(
+    expected: Option<&InjectionTarget>,
+    current_pid: Option<i32>,
+    current_selection: Option<(usize, usize)>,
+    secure_input_enabled: bool,
+    current_secure_field: bool,
+    block_secure_fields: bool,
+) -> Result<(), &'static str> {
+    if block_secure_fields {
+        if secure_input_enabled {
+            return Err("secure event input is active");
+        }
+        if current_secure_field {
+            return Err("focused field is a secure text field");
+        }
+    }
+    if let Some(target) = expected {
+        if current_pid != Some(target.pid) {
+            return Err("target application focus changed");
+        }
+        // Compare selection when both snapshots expose it (some Electron apps intermittently return None).
+        if let (Some(exp_sel), Some(cur_sel)) = (target.selection, current_selection)
+            && exp_sel != cur_sel
+        {
+            return Err("target caret or selection changed");
+        }
+    }
+    Ok(())
 }
 
 /// Pure heuristic determining whether a target bundle ID should bypass direct AX insertion.
@@ -175,24 +274,49 @@ impl SmartInjector {
         &self.config
     }
 
+    /// Captures a transient reference to the currently focused input target (never reads field text).
+    pub fn capture_target(&self) -> Option<InjectionTarget> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::capture_focused_target(self.config.block_secure_fields)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     /// Inserts `text` at the current caret (or replaces any active selection) in the frontmost app.
     pub fn inject_text(&self, text: &str) -> Result<InjectionResult, MacosError> {
+        self.inject_text_with_target(text, None)
+    }
+
+    /// Inserts `text` only if the focused app/field still matches `expected` (when provided).
+    pub fn inject_text_with_target(
+        &self,
+        text: &str,
+        expected: Option<&InjectionTarget>,
+    ) -> Result<InjectionResult, MacosError> {
         if text.is_empty() {
             return Ok(InjectionResult {
                 method: InjectionMethod::DirectAccessibility,
                 char_count: 0,
                 clipboard_restore_scheduled: false,
-                target_pid: crate::accessibility::frontmost_application().map(|a| a.pid),
+                target_pid: expected
+                    .map(|t| t.pid)
+                    .or_else(|| crate::accessibility::frontmost_application().map(|a| a.pid)),
             });
         }
 
         #[cfg(target_os = "macos")]
         {
-            macos_impl::inject_or_replace(text, &self.config)
+            macos_impl::inject_or_replace(text, &self.config, expected)
         }
 
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = expected;
             Err(MacosError::UnsupportedPlatform)
         }
     }
@@ -202,17 +326,26 @@ impl SmartInjector {
     /// If `replacement` is empty, deletes the current selection cleanly via direct AX or Backspace
     /// without touching the user's clipboard.
     pub fn replace_selected_text(&self, replacement: &str) -> Result<InjectionResult, MacosError> {
+        self.replace_selected_text_with_target(replacement, None)
+    }
+
+    /// Replaces the selected text only if the focused app/field still matches `expected` (when provided).
+    pub fn replace_selected_text_with_target(
+        &self,
+        replacement: &str,
+        expected: Option<&InjectionTarget>,
+    ) -> Result<InjectionResult, MacosError> {
         #[cfg(target_os = "macos")]
         {
             if replacement.is_empty() {
-                return macos_impl::delete_selection(&self.config);
+                return macos_impl::delete_selection(&self.config, expected);
             }
-            macos_impl::inject_or_replace(replacement, &self.config)
+            macos_impl::inject_or_replace(replacement, &self.config, expected)
         }
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = replacement;
+            let _ = (replacement, expected);
             Err(MacosError::UnsupportedPlatform)
         }
     }
@@ -222,13 +355,130 @@ impl SmartInjector {
 mod macos_impl {
     use super::*;
     use crate::accessibility::{ax::AxElement, frontmost_application};
-    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSData, NSString};
+    use std::ffi::c_void;
+    use std::sync::Arc;
     use std::thread;
+    use std::time::Instant;
+
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+    const K_CG_ANNOTATED_SESSION_EVENT_TAP: u32 = 2;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *mut c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGEventPostToPid(pid: i32, event: *mut c_void);
+    }
+
+    fn secure_event_input_enabled() -> bool {
+        unsafe { IsSecureEventInputEnabled() != 0 }
+    }
+
+    fn combined_modifiers_held() -> bool {
+        has_held_paste_modifiers(unsafe {
+            CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION)
+        })
+    }
+
+    pub(super) fn capture_focused_target(block_secure_fields: bool) -> Option<InjectionTarget> {
+        if block_secure_fields && secure_event_input_enabled() {
+            return None;
+        }
+        let front = frontmost_application()?;
+        let app_elem = AxElement::from_pid(front.pid)?;
+        let focused = app_elem.copy_element("AXFocusedUIElement")?;
+        let role = focused.copy_string("AXRole");
+        let subrole = focused.copy_string("AXSubrole");
+        if block_secure_fields && is_secure_field_role(role.as_deref(), subrole.as_deref()) {
+            return None;
+        }
+        let selection = focused.copy_cfrange("AXSelectedTextRange");
+        Some(InjectionTarget {
+            pid: front.pid,
+            bundle_id: front.bundle_id,
+            role,
+            subrole,
+            selection,
+            element: Some(Arc::new(focused)),
+        })
+    }
+
+    fn verify_live_target(
+        expected: Option<&InjectionTarget>,
+        block_secure_fields: bool,
+    ) -> Result<Option<i32>, MacosError> {
+        let secure_input = secure_event_input_enabled();
+        let front = frontmost_application();
+        let current_pid = front.as_ref().map(|a| a.pid);
+        let current = capture_focused_target(false);
+        let current_secure = current
+            .as_ref()
+            .is_some_and(|t| is_secure_field_role(t.role.as_deref(), t.subrole.as_deref()));
+
+        validate_target_guard(
+            expected,
+            current_pid,
+            current.as_ref().and_then(|t| t.selection),
+            secure_input,
+            current_secure,
+            block_secure_fields,
+        )
+        .map_err(|reason| MacosError::InjectionAborted(reason.to_string()))?;
+
+        if let Some(target) = expected
+            && let (Some(exp_elem), Some(cur_elem)) = (
+                target.element.as_deref(),
+                current.as_ref().and_then(|c| c.element.as_deref()),
+            )
+            && !exp_elem.is_same_element(cur_elem)
+        {
+            return Err(MacosError::InjectionAborted(
+                "focused input element changed".to_string(),
+            ));
+        }
+
+        Ok(expected.map(|t| t.pid).or(current_pid))
+    }
+
+    fn wait_for_modifiers_release(config: &InjectorConfig) -> Result<(), MacosError> {
+        if !combined_modifiers_held() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + config.max_modifier_wait;
+        let poll = config.modifier_poll_interval.max(Duration::from_millis(5));
+        while combined_modifiers_held() {
+            if Instant::now() >= deadline {
+                return Err(MacosError::InjectionAborted(
+                    "modifier keys remained held".to_string(),
+                ));
+            }
+            thread::sleep(poll);
+        }
+        Ok(())
+    }
 
     pub(crate) fn snapshot_pasteboard(pb: &NSPasteboard) -> PasteboardSnapshot {
         autoreleasepool(|_| {
@@ -368,29 +618,66 @@ mod macos_impl {
         focused.set_string_attribute("AXSelectedText", text).is_ok()
     }
 
-    fn post_keystroke(keycode: u16, flags: CGEventFlags) -> Result<(), MacosError> {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .or_else(|_| CGEventSource::new(CGEventSourceStateID::CombinedSessionState))
-            .map_err(|_| MacosError::EventSynthesisFailed)?;
+    fn post_keystroke(
+        keycode: u16,
+        flags: u64,
+        target_pid: Option<i32>,
+        post_to_target_pid: bool,
+    ) -> Result<(), MacosError> {
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
+        if source.is_null() {
+            return Err(MacosError::EventSynthesisFailed);
+        }
 
-        let key_down = CGEvent::new_keyboard_event(source.clone(), keycode, true)
-            .map_err(|_| MacosError::EventSynthesisFailed)?;
-        key_down.set_flags(flags);
+        let key_down = unsafe { CGEventCreateKeyboardEvent(source, keycode, true) };
+        let key_up = unsafe { CGEventCreateKeyboardEvent(source, keycode, false) };
+        unsafe { CFRelease(source) };
+        if key_down.is_null() || key_up.is_null() {
+            if !key_down.is_null() {
+                unsafe { CFRelease(key_down) };
+            }
+            if !key_up.is_null() {
+                unsafe { CFRelease(key_up) };
+            }
+            return Err(MacosError::EventSynthesisFailed);
+        }
 
-        let key_up = CGEvent::new_keyboard_event(source, keycode, false)
-            .map_err(|_| MacosError::EventSynthesisFailed)?;
-        key_up.set_flags(flags);
+        unsafe {
+            CGEventSetFlags(key_down, flags);
+            CGEventSetFlags(key_up, flags);
+        }
 
-        key_down.post(CGEventTapLocation::AnnotatedSession);
-        thread::sleep(Duration::from_millis(5));
-        key_up.post(CGEventTapLocation::AnnotatedSession);
+        if post_to_target_pid && let Some(pid) = target_pid {
+            unsafe {
+                CGEventPostToPid(pid, key_down);
+                thread::sleep(Duration::from_millis(5));
+                CGEventPostToPid(pid, key_up);
+            }
+        } else {
+            unsafe {
+                CGEventPost(K_CG_ANNOTATED_SESSION_EVENT_TAP, key_down);
+                thread::sleep(Duration::from_millis(5));
+                CGEventPost(K_CG_ANNOTATED_SESSION_EVENT_TAP, key_up);
+            }
+        }
+
+        unsafe {
+            CFRelease(key_down);
+            CFRelease(key_up);
+        }
         Ok(())
     }
 
-    pub(super) fn delete_selection(config: &InjectorConfig) -> Result<InjectionResult, MacosError> {
+    pub(super) fn delete_selection(
+        config: &InjectorConfig,
+        expected: Option<&InjectionTarget>,
+    ) -> Result<InjectionResult, MacosError> {
+        let verified_pid = verify_live_target(expected, config.block_secure_fields)?;
         let front = frontmost_application();
-        let target_pid = front.as_ref().map(|a| a.pid);
-        let bundle_id = front.as_ref().and_then(|a| a.bundle_id.as_deref());
+        let target_pid = verified_pid.or_else(|| front.as_ref().map(|a| a.pid));
+        let bundle_id = expected
+            .and_then(|t| t.bundle_id.as_deref())
+            .or_else(|| front.as_ref().and_then(|a| a.bundle_id.as_deref()));
 
         if config.prefer_direct_ax
             && !should_skip_direct_ax(bundle_id, &config.extra_skip_direct_ax_prefixes)
@@ -405,7 +692,9 @@ mod macos_impl {
             });
         }
 
-        post_keystroke(KEYCODE_DELETE, CGEventFlags::CGEventFlagNull)?;
+        wait_for_modifiers_release(config)?;
+        verify_live_target(expected, config.block_secure_fields)?;
+        post_keystroke(KEYCODE_DELETE, 0, target_pid, config.post_to_target_pid)?;
         Ok(InjectionResult {
             method: InjectionMethod::SyntheticDelete,
             char_count: 0,
@@ -417,10 +706,14 @@ mod macos_impl {
     pub(super) fn inject_or_replace(
         text: &str,
         config: &InjectorConfig,
+        expected: Option<&InjectionTarget>,
     ) -> Result<InjectionResult, MacosError> {
+        let verified_pid = verify_live_target(expected, config.block_secure_fields)?;
         let front = frontmost_application();
-        let target_pid = front.as_ref().map(|a| a.pid);
-        let bundle_id = front.as_ref().and_then(|a| a.bundle_id.as_deref());
+        let target_pid = verified_pid.or_else(|| front.as_ref().map(|a| a.pid));
+        let bundle_id = expected
+            .and_then(|t| t.bundle_id.as_deref())
+            .or_else(|| front.as_ref().and_then(|a| a.bundle_id.as_deref()));
         let char_count = text.chars().count();
 
         // Fast path: direct AX insertion for compatible native macOS controls.
@@ -437,8 +730,18 @@ mod macos_impl {
             });
         }
 
-        // Universal fallback: full multi-type NSPasteboard snapshot + transient write + Cmd+V + delayed restore.
+        // Wait for modifiers to release BEFORE touching the clipboard.
         let pb = NSPasteboard::generalPasteboard();
+        let initial_change_count = pb.changeCount();
+        wait_for_modifiers_release(config)?;
+        if pb.changeCount() != initial_change_count {
+            return Err(MacosError::InjectionAborted(
+                "clipboard changed while waiting for modifiers".to_string(),
+            ));
+        }
+        verify_live_target(expected, config.block_secure_fields)?;
+
+        // Universal fallback: full multi-type NSPasteboard snapshot + transient write + Cmd+V + delayed restore.
         let snapshot = snapshot_pasteboard(&pb);
         let expected_change_count = write_transient_text(&pb, text)?;
 
@@ -446,7 +749,29 @@ mod macos_impl {
             thread::sleep(config.paste_key_delay);
         }
 
-        if let Err(err) = post_keystroke(KEYCODE_V, CGEventFlags::CGEventFlagCommand) {
+        // Re-verify right before synthesizing Cmd+V so we never paste into a changed target/clipboard.
+        if pb.changeCount() != expected_change_count {
+            return Err(MacosError::InjectionAborted(
+                "clipboard changed before paste".to_string(),
+            ));
+        }
+        if combined_modifiers_held() {
+            let _ = restore_pasteboard_if_unchanged(&pb, &snapshot, expected_change_count);
+            return Err(MacosError::InjectionAborted(
+                "modifier key pressed before paste".to_string(),
+            ));
+        }
+        if let Err(err) = verify_live_target(expected, config.block_secure_fields) {
+            let _ = restore_pasteboard_if_unchanged(&pb, &snapshot, expected_change_count);
+            return Err(err);
+        }
+
+        if let Err(err) = post_keystroke(
+            KEYCODE_V,
+            K_CG_EVENT_FLAG_MASK_COMMAND,
+            target_pid,
+            config.post_to_target_pid,
+        ) {
             // Immediately restore the user's clipboard on keystroke synthesis error.
             let _ = restore_pasteboard_if_unchanged(&pb, &snapshot, expected_change_count);
             return Err(err);
@@ -498,6 +823,62 @@ mod tests {
             Some("com.example.CustomEditor"),
             &["com.example.custom".to_string()]
         ));
+    }
+
+    #[test]
+    fn held_modifiers_and_secure_field_guards_behave_safely() {
+        assert!(!has_held_paste_modifiers(0));
+        assert!(!has_held_paste_modifiers(0x0080_0000)); // Fn alone does not corrupt Cmd+V
+        assert!(has_held_paste_modifiers(0x0002_0000)); // Shift
+        assert!(has_held_paste_modifiers(0x0004_0000)); // Control
+        assert!(has_held_paste_modifiers(0x0008_0000)); // Option
+        assert!(has_held_paste_modifiers(0x0010_0000)); // Command
+
+        assert!(is_secure_field_role(Some("AXSecureTextField"), None));
+        assert!(is_secure_field_role(
+            Some("AXTextField"),
+            Some("AXSecureTextField")
+        ));
+        assert!(!is_secure_field_role(Some("AXTextField"), None));
+    }
+
+    #[test]
+    fn target_guard_blocks_secure_input_focus_shift_and_selection_drift() {
+        let target = InjectionTarget {
+            pid: 4242,
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            role: Some("AXTextArea".to_string()),
+            subrole: None,
+            selection: Some((10, 0)),
+            #[cfg(target_os = "macos")]
+            element: None,
+        };
+
+        assert_eq!(
+            validate_target_guard(Some(&target), Some(4242), Some((10, 0)), false, false, true),
+            Ok(())
+        );
+        // Electron/Chromium apps may omit AXSelectedTextRange intermittently; keep PID check passing.
+        assert_eq!(
+            validate_target_guard(Some(&target), Some(4242), None, false, false, true),
+            Ok(())
+        );
+        assert!(
+            validate_target_guard(Some(&target), Some(4242), Some((10, 0)), true, false, true)
+                .is_err()
+        );
+        assert!(
+            validate_target_guard(Some(&target), Some(4242), Some((10, 0)), false, true, true)
+                .is_err()
+        );
+        assert!(
+            validate_target_guard(Some(&target), Some(9999), Some((10, 0)), false, false, true)
+                .is_err()
+        );
+        assert!(
+            validate_target_guard(Some(&target), Some(4242), Some((14, 0)), false, false, true)
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "macos")]

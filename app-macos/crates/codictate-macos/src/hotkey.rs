@@ -22,6 +22,9 @@ pub const FLAG_CONTROL: u64 = 0x0004_0000;
 pub const FLAG_OPTION: u64 = 0x0008_0000;
 pub const FLAG_COMMAND: u64 = 0x0010_0000;
 pub const FLAG_FN: u64 = 0x0080_0000;
+/// Device-specific modifier masks (`NX_DEVICELALTKEYMASK` / `NX_DEVICERALTKEYMASK`).
+pub const FLAG_DEV_LEFT_OPTION: u64 = 0x0000_0020;
+pub const FLAG_DEV_RIGHT_OPTION: u64 = 0x0000_0040;
 
 /// Virtual keycodes (Carbon `HIToolbox/Events.h`).
 pub const KEYCODE_ESCAPE: u16 = 0x35; // 53
@@ -112,6 +115,15 @@ pub struct RawKeyEvent {
     pub is_autorepeat: bool,
 }
 
+/// Output of [`HotkeyStateMachine::handle_event_with_disposition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventDispatch {
+    pub event: Option<HotkeyEvent>,
+    /// When `true` and the event tap has Accessibility trust, suppress this event so it
+    /// does not leak into the foreground app (used solely for the cancelling `Escape` press/release).
+    pub consume: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MachineState {
     Idle,
@@ -134,6 +146,7 @@ pub struct HotkeyStateMachine {
     state: MachineState,
     trigger_is_down: bool,
     last_quick_tap_release: Option<Instant>,
+    consuming_escape: bool,
 }
 
 impl HotkeyStateMachine {
@@ -143,6 +156,7 @@ impl HotkeyStateMachine {
             state: MachineState::Idle,
             trigger_is_down: false,
             last_quick_tap_release: None,
+            consuming_escape: false,
         }
     }
 
@@ -167,36 +181,87 @@ impl HotkeyStateMachine {
     pub fn reset(&mut self) {
         self.state = MachineState::Idle;
         self.last_quick_tap_release = None;
+        self.consuming_escape = false;
+    }
+
+    /// Cancels any active session and clears trigger-down tracking (used on secure-input entry
+    /// or `CGEventTapDisabled*` recovery so no hold ever sticks).
+    pub fn reset_and_cancel(&mut self) -> Option<HotkeyEvent> {
+        let was_recording = self.is_recording();
+        self.state = MachineState::Idle;
+        self.trigger_is_down = false;
+        self.last_quick_tap_release = None;
+        self.consuming_escape = false;
+        was_recording.then_some(HotkeyEvent::CancelDictation)
     }
 
     /// Processes a raw keyboard event at timestamp `now` and returns a semantic [`HotkeyEvent`] if triggered.
     pub fn handle_event(&mut self, ev: RawKeyEvent, now: Instant) -> Option<HotkeyEvent> {
-        // 1. Escape cancels any active dictation session immediately.
-        if self.config.enable_escape_cancel
-            && ev.kind == RawKeyEventKind::KeyDown
-            && !ev.is_autorepeat
-            && ev.keycode == KEYCODE_ESCAPE
-            && self.is_recording()
-        {
-            self.last_quick_tap_release = None;
-            self.state = if self.trigger_is_down {
-                MachineState::SuppressedUntilRelease
-            } else {
-                MachineState::Idle
-            };
-            return Some(HotkeyEvent::CancelDictation);
+        self.handle_event_with_disposition(ev, now).event
+    }
+
+    /// Processes a raw keyboard event and reports both any semantic [`HotkeyEvent`] and whether
+    /// an active `CGEventTap` should swallow the event (only the cancelling `Escape` press/release).
+    pub fn handle_event_with_disposition(
+        &mut self,
+        ev: RawKeyEvent,
+        now: Instant,
+    ) -> EventDispatch {
+        // 1. Escape cancels any active dictation session and suppresses only that Escape keyDown/keyUp.
+        if self.config.enable_escape_cancel && ev.keycode == KEYCODE_ESCAPE {
+            if ev.kind == RawKeyEventKind::KeyUp {
+                let consume = self.consuming_escape;
+                self.consuming_escape = false;
+                return EventDispatch {
+                    event: None,
+                    consume,
+                };
+            }
+            if ev.kind == RawKeyEventKind::KeyDown {
+                if ev.is_autorepeat {
+                    return EventDispatch {
+                        event: None,
+                        consume: self.consuming_escape,
+                    };
+                }
+                if self.is_recording() {
+                    self.last_quick_tap_release = None;
+                    self.state = if self.trigger_is_down {
+                        MachineState::SuppressedUntilRelease
+                    } else {
+                        MachineState::Idle
+                    };
+                    self.consuming_escape = true;
+                    return EventDispatch {
+                        event: Some(HotkeyEvent::CancelDictation),
+                        consume: true,
+                    };
+                }
+                self.consuming_escape = false;
+                return EventDispatch {
+                    event: None,
+                    consume: false,
+                };
+            }
         }
 
         // 2. Check if this event transitions the configured trigger down or up.
         if let Some(now_down) = self.detect_trigger_transition(ev) {
             if now_down == self.trigger_is_down {
-                return None;
+                return EventDispatch {
+                    event: None,
+                    consume: false,
+                };
             }
             self.trigger_is_down = now_down;
-            return if now_down {
+            let event = if now_down {
                 self.on_trigger_down(ev.flags, now)
             } else {
                 self.on_trigger_up(now)
+            };
+            return EventDispatch {
+                event,
+                consume: false,
             };
         }
 
@@ -209,10 +274,16 @@ impl HotkeyStateMachine {
         {
             self.last_quick_tap_release = None;
             self.state = MachineState::SuppressedUntilRelease;
-            return Some(HotkeyEvent::CancelDictation);
+            return EventDispatch {
+                event: Some(HotkeyEvent::CancelDictation),
+                consume: false,
+            };
         }
 
-        None
+        EventDispatch {
+            event: None,
+            consume: false,
+        }
     }
 
     fn is_modifier_trigger(&self) -> bool {
@@ -250,11 +321,27 @@ impl HotkeyStateMachine {
                 }
             }
             HotkeyTrigger::RightOption => {
-                if ev.kind == RawKeyEventKind::FlagsChanged && ev.keycode == KEYCODE_RIGHT_OPTION {
-                    Some((ev.flags & FLAG_OPTION) != 0)
-                } else {
-                    None
+                if ev.kind != RawKeyEventKind::FlagsChanged {
+                    return None;
                 }
+                if ev.keycode != KEYCODE_RIGHT_OPTION {
+                    // Recover cleanly if another modifier was released after a missed Option keyUp.
+                    if self.trigger_is_down && (ev.flags & FLAG_OPTION) == 0 {
+                        return Some(false);
+                    }
+                    return None;
+                }
+                let left = (ev.flags & FLAG_DEV_LEFT_OPTION) != 0;
+                let right = (ev.flags & FLAG_DEV_RIGHT_OPTION) != 0;
+                let either_side = left || right;
+                // Prefer device-specific Right Option bit when the driver provides it; fall back to
+                // generic FLAG_OPTION only on keycode 61 when neither side bit is set.
+                let down = right || (!either_side && (ev.flags & FLAG_OPTION) != 0);
+                if down && !self.trigger_is_down && left {
+                    // Reject Left+Right Option chords as a fresh Right Option activation.
+                    return None;
+                }
+                Some(down)
             }
             HotkeyTrigger::RightCommand => {
                 if ev.kind == RawKeyEventKind::FlagsChanged && ev.keycode == KEYCODE_RIGHT_COMMAND {
@@ -387,7 +474,10 @@ pub struct HotkeyListener {
 }
 
 impl HotkeyListener {
-    /// Starts the global macOS listen-only `CGEventTap` on a dedicated `CFRunLoop` thread.
+    /// Starts the global macOS `CGEventTap` on a dedicated `CFRunLoop` thread.
+    ///
+    /// Uses an active tap (`.defaultTap`) when Accessibility is granted solely to suppress the
+    /// cancelling `Escape` press/release, and falls back to `.listenOnly` otherwise.
     pub fn start(config: HotkeyConfig) -> Result<Self, MacosError> {
         #[cfg(target_os = "macos")]
         {
@@ -449,6 +539,7 @@ mod macos_tap {
 
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
@@ -466,6 +557,11 @@ mod macos_tap {
         event: CGEventRef,
         user_info: *mut c_void,
     ) -> CGEventRef;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+    }
 
     unsafe extern "C" {
         fn CGEventTapCreate(
@@ -485,6 +581,7 @@ mod macos_tap {
         state_machine: HotkeyStateMachine,
         tx: Sender<HotkeyEvent>,
         tap_port: Arc<AtomicPtr<c_void>>,
+        can_consume: bool,
     }
 
     unsafe extern "C" fn event_tap_callback(
@@ -497,12 +594,15 @@ mod macos_tap {
             return event;
         }
 
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let consume = catch_unwind(AssertUnwindSafe(|| {
             let ctx = unsafe { &mut *(user_info as *mut TapCallbackContext) };
 
             if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
                 || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
             {
+                if let Some(ev) = ctx.state_machine.reset_and_cancel() {
+                    let _ = ctx.tx.try_send(ev);
+                }
                 let port = ctx.tap_port.load(Ordering::Acquire) as CFMachPortRef;
                 if !port.is_null() {
                     tracing::warn!(
@@ -511,18 +611,26 @@ mod macos_tap {
                     );
                     unsafe { CGEventTapEnable(port, true) };
                 }
-                return;
+                return false;
+            }
+
+            // Never record or trigger hotkeys while macOS Secure Event Input is active.
+            if unsafe { IsSecureEventInputEnabled() != 0 } {
+                if let Some(ev) = ctx.state_machine.reset_and_cancel() {
+                    let _ = ctx.tx.try_send(ev);
+                }
+                return false;
             }
 
             let kind = match event_type {
                 K_CG_EVENT_KEY_DOWN => RawKeyEventKind::KeyDown,
                 K_CG_EVENT_KEY_UP => RawKeyEventKind::KeyUp,
                 K_CG_EVENT_FLAGS_CHANGED => RawKeyEventKind::FlagsChanged,
-                _ => return,
+                _ => return false,
             };
 
             if event.is_null() {
-                return;
+                return false;
             }
 
             let flags = unsafe { CGEventGetFlags(event) };
@@ -538,15 +646,23 @@ mod macos_tap {
                 is_autorepeat,
             };
 
-            if let Some(ev) = ctx.state_machine.handle_event(raw, Instant::now())
+            let dispatch = ctx
+                .state_machine
+                .handle_event_with_disposition(raw, Instant::now());
+            if let Some(ev) = dispatch.event
                 && let Err(err) = ctx.tx.try_send(ev)
             {
                 tracing::warn!(?err, "dropping HotkeyEvent because receiver queue is full/closed");
             }
-        }));
+            ctx.can_consume && dispatch.consume
+        }))
+        .unwrap_or(false);
 
-        // Listen-only tap: always pass the original event straight through.
-        event
+        if consume {
+            ptr::null_mut()
+        } else {
+            event
+        }
     }
 
     pub(super) struct TapHandle {
@@ -576,11 +692,13 @@ mod macos_tap {
         let thread = thread::Builder::new()
             .name("codictate-hotkey-tap".to_string())
             .spawn(move || {
+                let trusted = crate::permissions::check_accessibility(false);
                 let tap_port_local = Arc::new(AtomicPtr::new(ptr::null_mut()));
                 let ctx_box = Box::new(TapCallbackContext {
                     state_machine: HotkeyStateMachine::new(config),
                     tx,
                     tap_port: Arc::clone(&tap_port_local),
+                    can_consume: trusted,
                 });
                 let ctx_ptr = Box::into_raw(ctx_box);
 
@@ -588,16 +706,33 @@ mod macos_tap {
                     | (1u64 << K_CG_EVENT_KEY_UP)
                     | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
 
-                let tap_port = unsafe {
+                let mut tap_port = unsafe {
                     CGEventTapCreate(
                         K_CG_SESSION_EVENT_TAP,
                         K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        if trusted {
+                            K_CG_EVENT_TAP_OPTION_DEFAULT
+                        } else {
+                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY
+                        },
                         mask,
                         event_tap_callback,
                         ctx_ptr.cast::<c_void>(),
                     )
                 };
+                if tap_port.is_null() && trusted {
+                    unsafe { (*ctx_ptr).can_consume = false };
+                    tap_port = unsafe {
+                        CGEventTapCreate(
+                            K_CG_SESSION_EVENT_TAP,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                            mask,
+                            event_tap_callback,
+                            ctx_ptr.cast::<c_void>(),
+                        )
+                    };
+                }
 
                 if tap_port.is_null() {
                     // Safe to reclaim immediately because no tap exists.
@@ -966,6 +1101,159 @@ mod tests {
                 },
                 t0,
             ),
+            Some(HotkeyEvent::StartDictation {
+                command_mode: false
+            })
+        );
+    }
+
+    #[test]
+    fn cancelling_escape_consumes_keydown_autorepeat_and_matching_keyup_only() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        let t0 = Instant::now();
+
+        // Escape while idle is passed straight through.
+        assert_eq!(
+            sm.handle_event_with_disposition(key_down(KEYCODE_ESCAPE, 0), t0),
+            EventDispatch {
+                event: None,
+                consume: false,
+            }
+        );
+
+        sm.handle_event(fn_flags_event(FLAG_FN), t0 + Duration::from_millis(10));
+        // First Escape while recording cancels AND is consumed.
+        assert_eq!(
+            sm.handle_event_with_disposition(
+                key_down(KEYCODE_ESCAPE, FLAG_FN),
+                t0 + Duration::from_millis(50),
+            ),
+            EventDispatch {
+                event: Some(HotkeyEvent::CancelDictation),
+                consume: true,
+            }
+        );
+        // Autorepeat Escape is also swallowed while key is held.
+        assert_eq!(
+            sm.handle_event_with_disposition(
+                RawKeyEvent {
+                    kind: RawKeyEventKind::KeyDown,
+                    keycode: KEYCODE_ESCAPE,
+                    flags: FLAG_FN,
+                    is_autorepeat: true,
+                },
+                t0 + Duration::from_millis(150),
+            ),
+            EventDispatch {
+                event: None,
+                consume: true,
+            }
+        );
+        // Matching KeyUp is swallowed once, then subsequent Escapes pass through.
+        assert_eq!(
+            sm.handle_event_with_disposition(
+                key_up(KEYCODE_ESCAPE, FLAG_FN),
+                t0 + Duration::from_millis(190),
+            ),
+            EventDispatch {
+                event: None,
+                consume: true,
+            }
+        );
+        assert_eq!(
+            sm.handle_event_with_disposition(
+                key_down(KEYCODE_ESCAPE, 0),
+                t0 + Duration::from_millis(300),
+            ),
+            EventDispatch {
+                event: None,
+                consume: false,
+            }
+        );
+    }
+
+    #[test]
+    fn right_option_uses_device_bits_and_recovers_from_missed_release() {
+        let ro_cfg = HotkeyConfig {
+            trigger: HotkeyTrigger::RightOption,
+            ..HotkeyConfig::default()
+        };
+        let mut sm = HotkeyStateMachine::new(ro_cfg);
+        let t0 = Instant::now();
+
+        // Left Option bit alone on keycode 61 must NOT start dictation.
+        assert_eq!(
+            sm.handle_event(
+                RawKeyEvent {
+                    kind: RawKeyEventKind::FlagsChanged,
+                    keycode: KEYCODE_RIGHT_OPTION,
+                    flags: FLAG_OPTION | FLAG_DEV_LEFT_OPTION,
+                    is_autorepeat: false,
+                },
+                t0,
+            ),
+            None
+        );
+
+        // Left + Right Option chord must NOT start dictation.
+        assert_eq!(
+            sm.handle_event(
+                RawKeyEvent {
+                    kind: RawKeyEventKind::FlagsChanged,
+                    keycode: KEYCODE_RIGHT_OPTION,
+                    flags: FLAG_OPTION | FLAG_DEV_LEFT_OPTION | FLAG_DEV_RIGHT_OPTION,
+                    is_autorepeat: false,
+                },
+                t0 + Duration::from_millis(20),
+            ),
+            None
+        );
+
+        // Clean Right Option starts dictation.
+        assert_eq!(
+            sm.handle_event(
+                RawKeyEvent {
+                    kind: RawKeyEventKind::FlagsChanged,
+                    keycode: KEYCODE_RIGHT_OPTION,
+                    flags: FLAG_OPTION | FLAG_DEV_RIGHT_OPTION,
+                    is_autorepeat: false,
+                },
+                t0 + Duration::from_millis(100),
+            ),
+            Some(HotkeyEvent::StartDictation {
+                command_mode: false
+            })
+        );
+
+        // Missed Right Option up: another modifier event arrives with Option cleared => Stop/Cancel cleanly.
+        assert_eq!(
+            sm.handle_event(
+                RawKeyEvent {
+                    kind: RawKeyEventKind::FlagsChanged,
+                    keycode: 56, // Shift
+                    flags: 0,
+                    is_autorepeat: false,
+                },
+                t0 + Duration::from_millis(400),
+            ),
+            Some(HotkeyEvent::StopDictation)
+        );
+        assert!(!sm.is_recording());
+    }
+
+    #[test]
+    fn reset_and_cancel_clears_active_hold_and_trigger_state() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        let t0 = Instant::now();
+
+        assert_eq!(sm.reset_and_cancel(), None);
+        sm.handle_event(fn_flags_event(FLAG_FN), t0);
+        assert!(sm.is_recording());
+        assert_eq!(sm.reset_and_cancel(), Some(HotkeyEvent::CancelDictation));
+        assert!(!sm.is_recording());
+        // Fresh press works immediately without needing a synthetic release first.
+        assert_eq!(
+            sm.handle_event(fn_flags_event(FLAG_FN), t0 + Duration::from_millis(50)),
             Some(HotkeyEvent::StartDictation {
                 command_mode: false
             })

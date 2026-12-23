@@ -407,7 +407,19 @@ pub(crate) mod ax {
         ptr: NonNull<c_void>,
     }
 
+    // `AXUIElementRef` is an immutable CoreFoundation reference safe to share/release across threads.
+    unsafe impl Send for AxElement {}
+    unsafe impl Sync for AxElement {}
+
+    unsafe extern "C" {
+        fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
+    }
+
     impl AxElement {
+        pub(crate) fn is_same_element(&self, other: &Self) -> bool {
+            unsafe { CFEqual(self.ptr.as_ptr() as CFTypeRef, other.ptr.as_ptr() as CFTypeRef) != 0 }
+        }
+
         pub(crate) fn from_pid(pid: i32) -> Option<Self> {
             let raw = unsafe { AXUIElementCreateApplication(pid) };
             let ptr = NonNull::new(raw as *mut c_void)?;

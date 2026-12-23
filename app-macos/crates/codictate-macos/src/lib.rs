@@ -3,6 +3,7 @@
 //! Provides zero-Electron, Apple Silicon native implementations of:
 //! - [`permissions`]: Accessibility, Input Monitoring, and Microphone permission checks & Settings deep links.
 //! - [`accessibility`]: 100% local in-RAM on-screen & cursor context reader with strict 50ms AX timeouts and privacy guardrails.
+//! - [`haptics`]: Native Force Touch trackpad haptics lifecycle for start/finish/cancel feedback.
 //! - [`hotkey`]: Native `CGEventTap` global hotkey engine (hold-to-talk, double-tap hands-free, command mode, escape cancel) with a pure testable state machine.
 //! - [`injector`]: Clipboard-preserving smart text injector (direct AX fast path + full multi-type `NSPasteboard` snapshot/restore + `Cmd+V`).
 //! - [`observer`]: Post-paste edit observer for auto-learning user corrections.
@@ -10,6 +11,7 @@
 use thiserror::Error;
 
 pub mod accessibility;
+pub mod haptics;
 pub mod hotkey;
 pub mod injector;
 pub mod observer;
@@ -49,6 +51,9 @@ pub enum MacosError {
     #[error("pasteboard operation failed: {0}")]
     PasteboardError(String),
 
+    #[error("injection aborted: {0}")]
+    InjectionAborted(String),
+
     #[error("background worker thread failed: {0}")]
     ThreadError(String),
 }
@@ -57,13 +62,14 @@ pub use accessibility::{
     FrontmostApp, RawScreenContext, capture_screen_context, check_privacy_block,
     extract_cursor_window, frontmost_application,
 };
+pub use haptics::{HapticPattern, TrackpadHaptics};
 pub use hotkey::{
-    HotkeyConfig, HotkeyEvent, HotkeyListener, HotkeyStateMachine, HotkeyTrigger, RawKeyEvent,
-    RawKeyEventKind,
+    EventDispatch, HotkeyConfig, HotkeyEvent, HotkeyListener, HotkeyStateMachine, HotkeyTrigger,
+    RawKeyEvent, RawKeyEventKind,
 };
 pub use injector::{
-    InjectionMethod, InjectionResult, InjectorConfig, PasteboardItemSnapshot, PasteboardSnapshot,
-    SmartInjector,
+    InjectionMethod, InjectionResult, InjectionTarget, InjectorConfig, PasteboardItemSnapshot,
+    PasteboardSnapshot, SmartInjector,
 };
 pub use observer::{
     ObservedEdit, ObserverConfig, PostPasteObserver, detect_observed_edit, diff_single_correction,
